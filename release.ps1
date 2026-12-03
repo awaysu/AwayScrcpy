@@ -2,7 +2,7 @@
 #   sign dist\scrcpy.exe -> build installer -> sign installer -> portable zip -> SHA256SUMS.txt
 # Output goes to release\. Signing is skipped when no code-signing certificate is found.
 param(
-    [string]$Version = '1.0.0',
+    [string]$Version = '1.0.1',
     [string]$CertSubject = 'Awaysu'
 )
 $ErrorActionPreference = 'Stop'

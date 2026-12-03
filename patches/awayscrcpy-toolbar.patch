@@ -21,10 +21,10 @@ index fd58098..e133353 100644
  check_functions = [
 diff --git a/app/src/away_toolbar.c b/app/src/away_toolbar.c
 new file mode 100644
-index 0000000..639b8f6
+index 0000000..cf950bd
 --- /dev/null
 +++ b/app/src/away_toolbar.c
-@@ -0,0 +1,1171 @@
+@@ -0,0 +1,1425 @@
 +#include "away_toolbar.h"
 +
 +#include <assert.h>
@@ -58,10 +58,11 @@ index 0000000..639b8f6
 +
 +void
 +sc_away_toolbar_render(struct sc_away_toolbar *tb, float scale,
-+                       int window_width) {
++                       int window_width, int window_height) {
 +    (void) tb;
 +    (void) scale;
 +    (void) window_width;
++    (void) window_height;
 +}
 +
 +bool
@@ -83,18 +84,27 @@ index 0000000..639b8f6
 +#include "util/log.h"
 +#include "util/str.h"
 +
++// Layout (in dp, vertical positions relative to the top of the toolbar): a
++// status line, then a row of buttons
 +#define BAR_H SC_AWAY_TOOLBAR_HEIGHT
-+#define BTN_Y 6.f
++#define BAR_MARGIN 8.f
++#define STATUS_H 24.f
++#define BTN_COUNT SC_AWAY_BUTTON_COUNT
++#define BTN_Y 24.f
 +#define BTN_H 28.f
 +#define BTN_GAP 6.f
++#define BTN_GAP_MIN 3.f
 +#define BTN_PAD 14.f
-+#define BTN_MIN_W 64.f
++#define BTN_PAD_MIN 6.f // below, switch to the short labels
++#define BTN_PAD_SHORT_MIN 2.f
++#define LABEL_STATUS (2 * BTN_COUNT)
 +#define REC_DOT_R 5.f
 +#define REC_DOT_GAP 7.f
 +#define FONT_BUTTON 14.f
 +#define FONT_STATUS 13.f
 +#define STATUS_DURATION SC_TICK_FROM_SEC(5)
 +#define RECORD_STOP_TIMEOUT_MS 15000
++#define AUDIO_DUP_MIN_SDK 33 // --audio-dup requires Android 13
 +
 +#define FONT_FACE L"Microsoft JhengHei UI"
 +
@@ -213,7 +223,8 @@ index 0000000..639b8f6
 +        return;
 +    }
 +
-+    static const char KEY[] = "save_dir=";
++    static const char KEY_DIR[] = "save_dir=";
++    static const char KEY_AUDIO[] = "audio=";
 +    char *line = data;
 +    while (line && *line) {
 +        char *next = strchr(line, '\n');
@@ -224,12 +235,15 @@ index 0000000..639b8f6
 +        if (len && line[len - 1] == '\r') {
 +            line[len - 1] = '\0';
 +        }
-+        if (!strncmp(line, KEY, sizeof(KEY) - 1) && line[sizeof(KEY) - 1]) {
-+            char *dir = SDL_strdup(line + sizeof(KEY) - 1);
++        if (!strncmp(line, KEY_DIR, sizeof(KEY_DIR) - 1)
++                && line[sizeof(KEY_DIR) - 1]) {
++            char *dir = SDL_strdup(line + sizeof(KEY_DIR) - 1);
 +            if (dir) {
 +                SDL_free(tb->save_dir);
 +                tb->save_dir = dir;
 +            }
++        } else if (!strncmp(line, KEY_AUDIO, sizeof(KEY_AUDIO) - 1)) {
++            tb->audio_pc = !strcmp(line + sizeof(KEY_AUDIO) - 1, "pc");
 +        }
 +        line = next;
 +    }
@@ -239,7 +253,8 @@ index 0000000..639b8f6
 +static void
 +save_config(struct sc_away_toolbar *tb) {
 +    char *content;
-+    int len = SDL_asprintf(&content, "save_dir=%s\n", tb->save_dir);
++    int len = SDL_asprintf(&content, "save_dir=%s\naudio=%s\n", tb->save_dir,
++                           tb->audio_pc ? "pc" : "device");
 +    if (len < 0) {
 +        return;
 +    }
@@ -356,8 +371,7 @@ index 0000000..639b8f6
 +
 +// Return the cached label texture, re-created if the text or size changed
 +static struct sc_away_label *
-+get_label(struct sc_away_toolbar *tb, enum sc_away_hit idx, const char *text,
-+          int px) {
++get_label(struct sc_away_toolbar *tb, int idx, const char *text, int px) {
 +    struct sc_away_label *label = &tb->labels[idx];
 +    if (label->tex && label->px == px && !strcmp(label->text, text)) {
 +        return label;
@@ -488,7 +502,7 @@ index 0000000..639b8f6
 +}
 +
 +/* ------------------------------------------------------------------------ */
-+/* recording (child "scrcpy --no-window --record=...")                      */
++/* child scrcpy processes                                                   */
 +/* ------------------------------------------------------------------------ */
 +
 +static void
@@ -506,20 +520,16 @@ index 0000000..639b8f6
 +    }
 +}
 +
++// Run this executable for the same device with the given options (a
++// NULL-terminated list), in its own process group, its output written to
++// log_path (useful on failure)
 +static bool
-+start_record(struct sc_away_toolbar *tb) {
-+    assert(!tb->rec_process);
-+
-+    char *path = make_output_path(tb, "record", "mp4");
-+    if (!path) {
-+        return false;
-+    }
-+
++spawn_scrcpy(struct sc_away_toolbar *tb, const char *const options[],
++             const char *log_path, HANDLE *out_process, DWORD *out_pid) {
 +    wchar_t exe_w[MAX_PATH * 2];
 +    DWORD exe_len = GetModuleFileNameW(NULL, exe_w, MAX_PATH * 2);
 +    char *exe = exe_len ? sc_str_from_wchars(exe_w) : NULL;
 +    char *serial_arg = NULL;
-+    char *record_arg = NULL;
 +    char *cmd = NULL;
 +    wchar_t *cmd_w = NULL;
 +    wchar_t *log_w = NULL;
@@ -532,21 +542,28 @@ index 0000000..639b8f6
 +    memset(&si, 0, sizeof(si));
 +    si.StartupInfo.cb = sizeof(si);
 +
-+    if (!exe || SDL_asprintf(&serial_arg, "--serial=%s", tb->serial) < 0
-+             || SDL_asprintf(&record_arg, "--record=%s", path) < 0) {
++    if (!exe || SDL_asprintf(&serial_arg, "--serial=%s", tb->serial) < 0) {
++        serial_arg = NULL;
 +        goto end;
 +    }
 +
-+    const char *const argv[] = {exe, serial_arg, "--no-window", record_arg,
-+                                NULL};
++    const char *argv[16];
++    unsigned argc = 0;
++    argv[argc++] = exe;
++    argv[argc++] = serial_arg;
++    for (unsigned i = 0; options[i]; ++i) {
++        assert(argc < SDL_arraysize(argv) - 1);
++        argv[argc++] = options[i];
++    }
++    argv[argc] = NULL;
++
 +    cmd = sc_command_serialize_windows(argv);
 +    cmd_w = cmd ? sc_str_to_wchars(cmd) : NULL;
-+    log_w = sc_str_to_wchars(tb->record_log_path);
++    log_w = sc_str_to_wchars(log_path);
 +    if (!cmd_w || !log_w) {
 +        goto end;
 +    }
 +
-+    // The child output goes to a log file (useful on failure)
 +    SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, TRUE};
 +    log = CreateFileW(log_w, GENERIC_WRITE, FILE_SHARE_READ, &sa,
 +                      CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -582,11 +599,8 @@ index 0000000..639b8f6
 +    }
 +    CloseHandle(pi.hThread);
 +
-+    tb->rec_process = pi.hProcess;
-+    tb->rec_pid = pi.dwProcessId;
-+    tb->rec_start = sc_tick_now();
-+    tb->rec_file = path;
-+    path = NULL; // owned by tb
++    *out_process = pi.hProcess;
++    *out_pid = pi.dwProcessId;
 +    ok = true;
 +
 +end:
@@ -602,9 +616,140 @@ index 0000000..639b8f6
 +    free(cmd);
 +    free(exe);
 +    SDL_free(serial_arg);
-+    SDL_free(record_arg);
-+    SDL_free(path);
 +    return ok;
++}
++
++/* ------------------------------------------------------------------------ */
++/* audio output (child "scrcpy --no-video --no-control --no-window")        */
++/* ------------------------------------------------------------------------ */
++
++// Capturing the audio output mutes the device, so the sound is forwarded to
++// the computer simply by running an audio-only scrcpy, and given back to the
++// device by terminating it.
++
++static void
++stop_audio(struct sc_away_toolbar *tb) {
++    if (tb->audio_process) {
++        // Nothing to finalize: kill it (the server on the device exits when
++        // its sockets are closed)
++        TerminateProcess(tb->audio_process, 0);
++        WaitForSingleObject(tb->audio_process, 3000);
++        CloseHandle(tb->audio_process);
++        tb->audio_process = NULL;
++    }
++    if (tb->audio_job) {
++        // Also kills the processes started by the child (adb)
++        CloseHandle(tb->audio_job);
++        tb->audio_job = NULL;
++    }
++    tb->dirty = true;
++}
++
++static bool
++start_audio(struct sc_away_toolbar *tb) {
++    assert(!tb->audio_process);
++
++    static const char *const options[] = {"--no-video", "--no-control",
++                                          "--no-window", NULL};
++    HANDLE process;
++    DWORD pid;
++    if (!spawn_scrcpy(tb, options, tb->audio_log_path, &process, &pid)) {
++        return false;
++    }
++
++    // Do not let the child play audio forever if this process is killed
++    HANDLE job = CreateJobObjectW(NULL, NULL);
++    if (job) {
++        JOBOBJECT_EXTENDED_LIMIT_INFORMATION info;
++        memset(&info, 0, sizeof(info));
++        info.BasicLimitInformation.LimitFlags =
++            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
++        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation,
++                                     &info, sizeof(info))
++                || !AssignProcessToJobObject(job, process)) {
++            CloseHandle(job);
++            job = NULL;
++        }
++    }
++
++    tb->audio_process = process;
++    tb->audio_job = job;
++    tb->dirty = true;
++    return true;
++}
++
++/* ------------------------------------------------------------------------ */
++/* recording (child "scrcpy --no-window --record=...")                      */
++/* ------------------------------------------------------------------------ */
++
++static int
++get_sdk(struct sc_away_toolbar *tb) {
++    if (!tb->sdk) {
++        tb->sdk = -1;
++        struct sc_intr intr;
++        if (sc_intr_init(&intr)) {
++            uint16_t sdk = sc_adb_get_device_sdk_version(&intr, tb->serial);
++            sc_intr_destroy(&intr);
++            if (sdk) {
++                tb->sdk = sdk;
++            }
++        }
++    }
++    return tb->sdk;
++}
++
++// The recording always includes the audio, captured by the recorder itself.
++// Only one process captures the audio at a time:
++//  - audio on the computer: the recorder replaces the audio forwarding
++//    process, and plays the audio it captures;
++//  - audio on the device: the recorder duplicates the audio (Android 13+), so
++//    the device keeps playing; on older versions, the device is muted while
++//    recording.
++static bool
++start_record(struct sc_away_toolbar *tb, bool *device_muted) {
++    assert(!tb->rec_process);
++    *device_muted = false;
++
++    char *path = make_output_path(tb, "record", "mp4");
++    char *record_arg = NULL;
++    if (!path || SDL_asprintf(&record_arg, "--record=%s", path) < 0) {
++        SDL_free(path);
++        return false;
++    }
++
++    const char *options[8];
++    unsigned n = 0;
++    options[n++] = "--no-window";
++    options[n++] = record_arg;
++    if (tb->audio_pc) {
++        stop_audio(tb);
++    } else {
++        options[n++] = "--no-audio-playback";
++        if (get_sdk(tb) >= AUDIO_DUP_MIN_SDK) {
++            options[n++] = "--audio-dup";
++        } else {
++            *device_muted = true;
++        }
++    }
++    options[n] = NULL;
++
++    HANDLE process;
++    DWORD pid;
++    bool ok = spawn_scrcpy(tb, options, tb->record_log_path, &process, &pid);
++    SDL_free(record_arg);
++    if (!ok) {
++        SDL_free(path);
++        if (tb->audio_pc) {
++            start_audio(tb); // ignore failure, detected on tick
++        }
++        return false;
++    }
++
++    tb->rec_process = process;
++    tb->rec_pid = pid;
++    tb->rec_start = sc_tick_now();
++    tb->rec_file = path;
++    return true;
 +}
 +
 +// Build the result message for a finished recording (takes ownership of path)
@@ -774,10 +919,40 @@ index 0000000..639b8f6
 +        }
 +    }
 +
++    if (tb->audio_process
++            && WaitForSingleObject(tb->audio_process, 0) == WAIT_OBJECT_0) {
++        // the audio process exited by itself (audio capture not supported,
++        // device disconnected...)
++        stop_audio(tb);
++        tb->audio_pc = false; // not saved: retry on next start
++        set_status(tb, true, "Audio forwarding stopped, see %s",
++                   tb->audio_log_path);
++    }
++
 +    if (tb->status_until && sc_tick_now() >= tb->status_until) {
 +        tb->status_until = 0;
 +        tb->dirty = true;
 +    }
++}
++
++static void
++toggle_audio(struct sc_away_toolbar *tb) {
++    if (tb->rec_process) {
++        set_status(tb, true, "Cannot switch audio while recording");
++        return;
++    }
++    if (tb->audio_pc) {
++        stop_audio(tb);
++        tb->audio_pc = false;
++        set_status(tb, false, "Audio: played by the device");
++    } else if (start_audio(tb)) {
++        tb->audio_pc = true;
++        set_status(tb, false, "Audio: forwarded to this computer");
++    } else {
++        set_status(tb, true, "Cannot start audio forwarding");
++        return;
++    }
++    save_config(tb);
 +}
 +
 +static void
@@ -786,19 +961,23 @@ index 0000000..639b8f6
 +        case SC_AWAY_HIT_SCREENSHOT:
 +            start_screenshot(tb);
 +            break;
-+        case SC_AWAY_HIT_RECORD:
++        case SC_AWAY_HIT_RECORD: {
 +            if (tb->rec_stopping) {
 +                break;
 +            }
++            bool muted;
 +            if (tb->rec_process) {
 +                stop_record(tb);
-+            } else if (start_record(tb)) {
-+                set_status(tb, false, "Recording: %s", basename_of(tb->rec_file));
++            } else if (start_record(tb, &muted)) {
++                set_status(tb, false, "Recording%s: %s",
++                           muted ? " (device muted meanwhile)" : "",
++                           basename_of(tb->rec_file));
 +                tb->status_until = 0; // the record button shows the state
 +            } else {
 +                set_status(tb, true, "Cannot start recording");
 +            }
 +            break;
++        }
 +        case SC_AWAY_HIT_FOLDER:
 +            if (!tb->folder_dialog_open) {
 +                tb->folder_dialog_open = true;
@@ -807,8 +986,12 @@ index 0000000..639b8f6
 +                                         tb->save_dir, false);
 +            }
 +            break;
++        case SC_AWAY_HIT_OPEN:
 +        case SC_AWAY_HIT_STATUS:
 +            open_save_dir(tb);
++            break;
++        case SC_AWAY_HIT_AUDIO:
++            toggle_audio(tb);
 +            break;
 +        default:
 +            break;
@@ -830,9 +1013,19 @@ index 0000000..639b8f6
 +    return ds / pd;
 +}
 +
++// Whether the y window coordinate is inside the toolbar (at the bottom)
++static bool
++in_bar(struct sc_away_toolbar *tb, float y) {
++    int h;
++    if (!SDL_GetWindowSize(tb->window, NULL, &h)) {
++        return false;
++    }
++    return y >= h - sc_away_toolbar_height(tb) && y < h;
++}
++
 +static enum sc_away_hit
 +hit_test(struct sc_away_toolbar *tb, float x, float y) {
-+    if (y < 0 || y >= sc_away_toolbar_height(tb)) {
++    if (!in_bar(tb, y)) {
 +        return SC_AWAY_HIT_NONE;
 +    }
 +    for (int i = 0; i < SC_AWAY_HIT_COUNT; ++i) {
@@ -877,6 +1070,10 @@ index 0000000..639b8f6
 +            }
 +            set_status(tb, msg->error, "%s", msg->text ? msg->text : "");
 +            free_msg(msg);
++            if (tb->audio_pc && !tb->audio_process && !tb->rec_process) {
++                // the recorder was playing the audio: forward it again
++                start_audio(tb); // ignore failure, detected on tick
++            }
 +            return true;
 +        }
 +        case SC_EVENT_AWAY_FOLDER_SELECTED: {
@@ -916,11 +1113,10 @@ index 0000000..639b8f6
 +            }
 +            // Consume hover inside the toolbar, but not a drag started in the
 +            // device content
-+            return y < sc_away_toolbar_height(tb) && !event->motion.state;
++            return in_bar(tb, y) && !event->motion.state;
 +        }
 +        case SDL_EVENT_MOUSE_BUTTON_DOWN:
-+            if (event->button.y >= sc_away_toolbar_height(tb)
-+                    || tb->press_active) {
++            if (!in_bar(tb, event->button.y) || tb->press_active) {
 +                return tb->press_active;
 +            }
 +            tb->press_active = true;
@@ -950,7 +1146,7 @@ index 0000000..639b8f6
 +            return true;
 +        }
 +        case SDL_EVENT_MOUSE_WHEEL:
-+            return event->wheel.mouse_y < sc_away_toolbar_height(tb);
++            return in_bar(tb, event->wheel.mouse_y);
 +        default:
 +            return false;
 +    }
@@ -999,7 +1195,7 @@ index 0000000..639b8f6
 +
 +void
 +sc_away_toolbar_render(struct sc_away_toolbar *tb, float scale,
-+                       int window_width) {
++                       int window_width, int window_height) {
 +    if (!tb->enabled) {
 +        return;
 +    }
@@ -1013,60 +1209,108 @@ index 0000000..639b8f6
 +    float s = ui * scale; // dp -> pixels
 +    float width_dp = window_width / ui;
 +    float bar_dp = sc_away_toolbar_height(tb) / ui;
++    float top = window_height / ui - bar_dp; // the bar is at the bottom
 +
 +    // background
 +    set_color(r, 0x1F1F23);
-+    fill(r, s, 0, 0, width_dp, bar_dp);
++    fill(r, s, 0, top, width_dp, bar_dp);
 +    set_color(r, 0x38383F);
-+    fill(r, s, 0, bar_dp - 1 / s, width_dp, 1 / s);
++    fill(r, s, 0, top, width_dp, 1 / s);
 +
 +    int btn_px = (int) (FONT_BUTTON * s + 0.5f);
 +    int status_px = (int) (FONT_STATUS * s + 0.5f);
 +    bool recording = tb->rec_process != NULL;
 +
-+    char rec_text[64];
++    // Button labels: [0] full, [1] short (if the window is too narrow)
++    char rec_text[2][32];
 +    if (tb->rec_stopping) {
-+        SDL_strlcpy(rec_text, "Saving...", sizeof(rec_text));
++        SDL_strlcpy(rec_text[0], "Saving...", sizeof(rec_text[0]));
++        SDL_strlcpy(rec_text[1], "...", sizeof(rec_text[1]));
 +    } else if (recording) {
 +        unsigned secs = (unsigned) ((sc_tick_now() - tb->rec_start)
 +                                    / SC_TICK_FROM_SEC(1));
-+        SDL_snprintf(rec_text, sizeof(rec_text), "Stop %02u:%02u",
++        SDL_snprintf(rec_text[0], sizeof(rec_text[0]), "Stop %02u:%02u",
++                     secs / 60, secs % 60);
++        SDL_snprintf(rec_text[1], sizeof(rec_text[1]), "%02u:%02u",
 +                     secs / 60, secs % 60);
 +    } else {
-+        SDL_strlcpy(rec_text, "Record", sizeof(rec_text));
++        SDL_strlcpy(rec_text[0], "Record", sizeof(rec_text[0]));
++        SDL_strlcpy(rec_text[1], "Rec", sizeof(rec_text[1]));
 +    }
 +
-+    const char *texts[3] = {
-+        tb->screenshot_busy ? "Capturing..." : "Screenshot",
-+        rec_text,
-+        "Save Folder",
++    const char *texts[2][BTN_COUNT] = {
++        {
++            tb->screenshot_busy ? "Capturing..." : "Screenshot",
++            rec_text[0],
++            "Save Folder",
++            "Open Folder",
++            tb->audio_pc ? "Audio: PC" : "Audio: Device",
++        },
++        {
++            tb->screenshot_busy ? "..." : "Shot",
++            rec_text[1],
++            "Set Dir",
++            "Open Dir",
++            tb->audio_pc ? "Snd: PC" : "Snd: Dev",
++        },
 +    };
 +
-+    float x = 8;
-+    for (int i = 0; i < 3; ++i) {
-+        struct sc_away_label *label = get_label(tb, i, texts[i], btn_px);
-+        float text_w = label->tex ? label->w / s : 0;
-+        float content_w = text_w;
-+        if (i == SC_AWAY_HIT_RECORD && !tb->rec_stopping) {
-+            content_w += 2 * REC_DOT_R + REC_DOT_GAP;
++    // Use the full labels if they fit, the short ones otherwise, and shrink
++    // the padding to the available width
++    float avail = width_dp - 2 * BAR_MARGIN;
++    float rec_dot_w = tb->rec_stopping ? 0 : 2 * REC_DOT_R + REC_DOT_GAP;
++    struct sc_away_label *labels[BTN_COUNT];
++    float content_w[BTN_COUNT];
++    float pad = BTN_PAD;
++    float gap = BTN_GAP;
++    for (int set = 0; set < 2; ++set) {
++        float total = 0;
++        for (int i = 0; i < BTN_COUNT; ++i) {
++            labels[i] = get_label(tb, set * BTN_COUNT + i, texts[set][i],
++                                  btn_px);
++            content_w[i] = labels[i]->tex ? labels[i]->w / s : 0;
++            if (i == SC_AWAY_HIT_RECORD) {
++                content_w[i] += rec_dot_w;
++            }
++            total += content_w[i];
 +        }
-+        float w = SDL_max(content_w + 2 * BTN_PAD, BTN_MIN_W);
++        gap = BTN_GAP;
++        pad = (avail - total - (BTN_COUNT - 1) * gap) / (2 * BTN_COUNT);
++        if (pad < BTN_PAD_MIN) {
++            gap = BTN_GAP_MIN;
++            pad = (avail - total - (BTN_COUNT - 1) * gap) / (2 * BTN_COUNT);
++        }
++        if (pad >= BTN_PAD_MIN) {
++            break;
++        }
++    }
++    pad = SDL_clamp(pad, BTN_PAD_SHORT_MIN, BTN_PAD);
++
++    float x = BAR_MARGIN;
++    for (int i = 0; i < BTN_COUNT; ++i) {
++        struct sc_away_label *label = labels[i];
++        float w = content_w[i] + 2 * pad;
 +
 +        bool disabled = (i == SC_AWAY_HIT_SCREENSHOT && tb->screenshot_busy)
-+                     || (i == SC_AWAY_HIT_RECORD && tb->rec_stopping);
++                     || (i == SC_AWAY_HIT_RECORD && tb->rec_stopping)
++                     || (i == SC_AWAY_HIT_AUDIO && recording);
 +        uint32_t bg = 0x2E2E35;
++        uint32_t bg_hover = 0x3E3E47;
 +        if (i == SC_AWAY_HIT_RECORD && recording) {
 +            bg = 0x5C2020;
++            bg_hover = 0x742828;
++        } else if (i == SC_AWAY_HIT_AUDIO && tb->audio_pc) {
++            bg = 0x1F4468;
++            bg_hover = 0x285684;
 +        }
 +        if (!disabled && tb->hover == i) {
-+            bg = tb->pressed == i ? 0x50505C : (bg == 0x5C2020 ? 0x742828
-+                                                               : 0x3E3E47);
++            bg = tb->pressed == i ? 0x50505C : bg_hover;
 +        }
 +        set_color(r, bg);
-+        fill(r, s, x, BTN_Y, w, BTN_H);
++        fill(r, s, x, top + BTN_Y, w, BTN_H);
 +
-+        float cx = x + (w - content_w) / 2;
-+        float cy = BTN_Y + BTN_H / 2;
++        float cx = x + pad;
++        float cy = top + BTN_Y + BTN_H / 2;
 +        if (i == SC_AWAY_HIT_RECORD && !tb->rec_stopping) {
 +            set_color(r, recording ? 0xFFFFFF : 0xE53935);
 +            if (recording) {
@@ -1075,35 +1319,35 @@ index 0000000..639b8f6
 +            } else {
 +                fill_circle(r, s, cx + REC_DOT_R, cy, REC_DOT_R);
 +            }
-+            cx += 2 * REC_DOT_R + REC_DOT_GAP;
++            cx += rec_dot_w;
 +        }
 +        draw_label(r, label, cx * s, cy * s,
 +                   disabled ? 0x8A8A92 : 0xF0F0F0);
 +
 +        tb->hit_rects[i] =
-+            (SDL_FRect) {x * ui, BTN_Y * ui, w * ui, BTN_H * ui};
-+        x += w + BTN_GAP;
++            (SDL_FRect) {x * ui, (top + BTN_Y) * ui, w * ui, BTN_H * ui};
++        x += w + gap;
 +    }
 +
-+    // status text (clipped to the remaining space; click opens the folder)
-+    float sx = x + 6;
-+    float sw = width_dp - sx - 8;
++    // status line above the buttons (clipped; click opens the folder)
++    float sx = BAR_MARGIN + 2;
++    float sw = width_dp - sx - BAR_MARGIN;
 +    const char *status = tb->status_until || recording ? tb->status
 +                                                       : tb->save_dir;
 +    uint32_t color = !tb->status_until && !recording ? 0x9A9AA2
 +                   : tb->status_error ? 0xFF8A80 : 0x9CD69C;
 +    if (sw > 0) {
 +        struct sc_away_label *label =
-+            get_label(tb, SC_AWAY_HIT_STATUS, status, status_px);
-+        SDL_Rect clip = {(int) (sx * s), 0, (int) (sw * s),
-+                         (int) (bar_dp * s)};
++            get_label(tb, LABEL_STATUS, status, status_px);
++        SDL_Rect clip = {(int) (sx * s), (int) (top * s), (int) (sw * s),
++                         (int) (STATUS_H * s)};
 +        SDL_SetRenderClipRect(r, &clip);
-+        draw_label(r, label, sx * s, bar_dp / 2.f * s,
++        draw_label(r, label, sx * s, (top + STATUS_H / 2 + 1) * s,
 +                   tb->hover == SC_AWAY_HIT_STATUS ? 0xFFFFFF : color);
 +        SDL_SetRenderClipRect(r, NULL);
 +        float lw = label->tex ? SDL_min(label->w / s, sw) : 0;
 +        tb->hit_rects[SC_AWAY_HIT_STATUS] =
-+            (SDL_FRect) {sx * ui, 0, lw * ui, bar_dp * ui};
++            (SDL_FRect) {sx * ui, top * ui, lw * ui, STATUS_H * ui};
 +    } else {
 +        tb->hit_rects[SC_AWAY_HIT_STATUS] = (SDL_FRect) {0, 0, 0, 0};
 +    }
@@ -1136,7 +1380,8 @@ index 0000000..639b8f6
 +    char *pref = SDL_GetPrefPath(NULL, "AwayScrcpy");
 +    if (!pref || !tb->serial
 +            || SDL_asprintf(&tb->config_path, "%sconfig.txt", pref) < 0
-+            || SDL_asprintf(&tb->record_log_path, "%srecord.log", pref) < 0) {
++            || SDL_asprintf(&tb->record_log_path, "%srecord.log", pref) < 0
++            || SDL_asprintf(&tb->audio_log_path, "%saudio.log", pref) < 0) {
 +        LOGW("AwayScrcpy toolbar disabled (initialization failed)");
 +        SDL_free(pref);
 +        sc_away_toolbar_destroy(tb);
@@ -1151,9 +1396,14 @@ index 0000000..639b8f6
 +        tb->save_dir = SDL_strdup(".");
 +    }
 +
++    if (tb->audio_pc && !start_audio(tb)) {
++        tb->audio_pc = false;
++    }
++
 +    tb->timer = SDL_AddTimer(500, on_timer, NULL);
 +    tb->enabled = true;
-+    LOGI("AwayScrcpy toolbar enabled, save folder: %s", tb->save_dir);
++    LOGI("AwayScrcpy toolbar enabled, save folder: %s, audio: %s",
++         tb->save_dir, tb->audio_pc ? "computer" : "device");
 +}
 +
 +void
@@ -1177,7 +1427,9 @@ index 0000000..639b8f6
 +        clear_record_state(tb);
 +    }
 +
-+    for (int i = 0; i < SC_AWAY_HIT_COUNT; ++i) {
++    stop_audio(tb);
++
++    for (int i = 0; i < SC_AWAY_LABEL_COUNT; ++i) {
 +        if (tb->labels[i].tex) {
 +            SDL_DestroyTexture(tb->labels[i].tex);
 +            tb->labels[i].tex = NULL;
@@ -1188,25 +1440,32 @@ index 0000000..639b8f6
 +    SDL_free(tb->save_dir);
 +    SDL_free(tb->config_path);
 +    SDL_free(tb->record_log_path);
++    SDL_free(tb->audio_log_path);
 +    tb->serial = NULL;
 +    tb->save_dir = NULL;
 +    tb->config_path = NULL;
 +    tb->record_log_path = NULL;
++    tb->audio_log_path = NULL;
 +    tb->enabled = false;
 +}
 +
 +#endif // _WIN32
 diff --git a/app/src/away_toolbar.h b/app/src/away_toolbar.h
 new file mode 100644
-index 0000000..5af3c52
+index 0000000..3babb05
 --- /dev/null
 +++ b/app/src/away_toolbar.h
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,118 @@
 +#ifndef SC_AWAY_TOOLBAR_H
 +#define SC_AWAY_TOOLBAR_H
 +
-+// AwayScrcpy: toolbar drawn at the top of the scrcpy window, with three
-+// buttons: screenshot, record (start/stop) and save folder selection.
++// AwayScrcpy: toolbar drawn at the bottom of the scrcpy window: a status line
++// and five buttons: screenshot, record (start/stop), save folder selection,
++// open the save folder, and audio output (device or computer).
++//
++// The main scrcpy process never captures audio (see cli.c), so the device
++// keeps playing its own sound by default. Audio forwarding to the computer and
++// recording are done by child scrcpy processes.
 +//
 +// Only implemented on Windows; on other platforms the toolbar is disabled
 +// (height 0) and scrcpy behaves exactly as upstream.
@@ -1219,16 +1478,22 @@ index 0000000..5af3c52
 +
 +#include "util/tick.h"
 +
-+#define SC_AWAY_TOOLBAR_HEIGHT 40 // in window coordinates
++#define SC_AWAY_TOOLBAR_HEIGHT 60 // in dp
 +
 +enum sc_away_hit {
 +    SC_AWAY_HIT_NONE = -1,
 +    SC_AWAY_HIT_SCREENSHOT = 0,
 +    SC_AWAY_HIT_RECORD,
 +    SC_AWAY_HIT_FOLDER,
++    SC_AWAY_HIT_OPEN,
++    SC_AWAY_HIT_AUDIO,
 +    SC_AWAY_HIT_STATUS, // click on the status text opens the save folder
 +    SC_AWAY_HIT_COUNT,
 +};
++
++#define SC_AWAY_BUTTON_COUNT SC_AWAY_HIT_STATUS
++// full and short variants of each button label, and the status text
++#define SC_AWAY_LABEL_COUNT (2 * SC_AWAY_BUTTON_COUNT + 1)
 +
 +struct sc_away_label {
 +    char text[160];
@@ -1248,6 +1513,7 @@ index 0000000..5af3c52
 +    char *save_dir; // UTF-8
 +    char *config_path; // UTF-8
 +    char *record_log_path; // UTF-8
++    char *audio_log_path; // UTF-8
 +    SDL_TimerID timer;
 +
 +    // layout (window coordinates), updated on each render
@@ -1267,12 +1533,19 @@ index 0000000..5af3c52
 +    sc_tick rec_start;
 +    char *rec_file;
 +
++    // audio: played by the device (default), or forwarded to the computer by
++    // a child scrcpy process
++    bool audio_pc;
++    void *audio_process; // HANDLE, or NULL
++    void *audio_job; // HANDLE of the job killing the child with us, or NULL
++    int sdk; // device SDK version (0 if not retrieved yet, -1 if unknown)
++
 +    // transient status message (if status_until != 0)
 +    char status[512];
 +    bool status_error;
 +    sc_tick status_until;
 +
-+    struct sc_away_label labels[SC_AWAY_HIT_COUNT];
++    struct sc_away_label labels[SC_AWAY_LABEL_COUNT];
 +};
 +
 +// Initialize the toolbar. If enable is false (or on failure), the toolbar is
@@ -1285,14 +1558,14 @@ index 0000000..5af3c52
 +void
 +sc_away_toolbar_destroy(struct sc_away_toolbar *tb);
 +
-+// Height reserved at the top of the window (0 if disabled)
++// Height reserved at the bottom of the window (0 if disabled)
 +uint16_t
 +sc_away_toolbar_height(const struct sc_away_toolbar *tb);
 +
 +// Draw the toolbar (renderer coordinates are in pixels)
 +void
 +sc_away_toolbar_render(struct sc_away_toolbar *tb, float scale,
-+                       int window_width);
++                       int window_width, int window_height);
 +
 +// Return true if the event was consumed by the toolbar.
 +// After the call, tb->dirty indicates whether a re-render is needed.
@@ -1301,6 +1574,26 @@ index 0000000..5af3c52
 +                             const SDL_Event *event);
 +
 +#endif
+diff --git a/app/src/cli.c b/app/src/cli.c
+index 785e8b9..18547b9 100644
+--- a/app/src/cli.c
++++ b/app/src/cli.c
+@@ -2971,6 +2971,15 @@ parse_args_with_getopt(struct scrcpy_cli_args *args, int argc, char *argv[],
+         opts->audio_playback = false;
+     }
+ 
++#ifdef _WIN32
++    // AwayScrcpy: the mirroring window does not play audio, so that the device
++    // keeps playing its own sound by default. The toolbar forwards audio to
++    // the computer on demand, using a child process.
++    if (opts->video_playback && !otg) {
++        opts->audio_playback = false;
++    }
++#endif
++
+     if (opts->video && !opts->video_playback && !opts->record_filename
+             && !v4l2) {
+         LOGI("No video playback, no recording, no V4L2 sink: video disabled");
 diff --git a/app/src/events.h b/app/src/events.h
 index 0c7b4c3..435a983 100644
 --- a/app/src/events.h
@@ -1330,7 +1623,7 @@ index 7738800..2209f7f 100644
              .fp = fp,
              .kp = kp,
 diff --git a/app/src/screen.c b/app/src/screen.c
-index 5c280c7..ad2c65f 100644
+index 5c280c7..c088d51 100644
 --- a/app/src/screen.c
 +++ b/app/src/screen.c
 @@ -14,12 +14,26 @@
@@ -1428,11 +1721,11 @@ index 5c280c7..ad2c65f 100644
 +    window_size.height = window_size.height > tb ? window_size.height - tb : 1;
      compute_content_rect(window_size, screen->content_size, is_icon,
                           screen->render_fit, &screen->rect);
-+    screen->rect.y += tb;
++    // the toolbar is below the content
  }
  
  // render the texture to the renderer
-@@ -306,6 +334,15 @@ sc_screen_render(struct sc_screen *screen, bool update_content_rect) {
+@@ -306,6 +334,16 @@ sc_screen_render(struct sc_screen *screen, bool update_content_rect) {
      }
  
  end:
@@ -1442,13 +1735,14 @@ index 5c280c7..ad2c65f 100644
 +            tb_scale = 1;
 +        }
 +        struct sc_size ws = sc_sdl_get_window_size(screen->window);
-+        sc_away_toolbar_render(&screen->toolbar, tb_scale, ws.width);
++        sc_away_toolbar_render(&screen->toolbar, tb_scale, ws.width,
++                               ws.height);
 +        screen->toolbar.dirty = false;
 +    }
      sc_sdl_render_present(renderer);
  }
  
-@@ -338,8 +375,9 @@ sc_screen_on_resize(struct sc_screen *screen, const SDL_WindowEvent *event) {
+@@ -338,8 +376,9 @@ sc_screen_on_resize(struct sc_screen *screen, const SDL_WindowEvent *event) {
          if (screen->flex_display) {
              assert(!(event->data1 & ~0xFFFF));
              assert(!(event->data2 & ~0xFFFF));
@@ -1459,7 +1753,7 @@ index 5c280c7..ad2c65f 100644
  
              struct sc_resize_tracker *tracker = &screen->resize_tracker;
              if (tracker->time
-@@ -477,6 +515,9 @@ sc_screen_init(struct sc_screen *screen,
+@@ -477,6 +516,9 @@ sc_screen_init(struct sc_screen *screen,
                 const struct sc_screen_params *params) {
      screen->controller = params->controller;
  
@@ -1469,7 +1763,7 @@ index 5c280c7..ad2c65f 100644
      screen->resize_pending = false;
      screen->window_shown = false;
      screen->paused = false;
-@@ -701,6 +742,10 @@ sc_screen_init(struct sc_screen *screen,
+@@ -701,6 +743,10 @@ sc_screen_init(struct sc_screen *screen,
          }
      }
  
@@ -1480,7 +1774,7 @@ index 5c280c7..ad2c65f 100644
      return true;
  
  error_destroy_texture:
-@@ -735,20 +780,21 @@ sc_screen_show_initial_window(struct sc_screen *screen) {
+@@ -735,20 +781,21 @@ sc_screen_show_initial_window(struct sc_screen *screen) {
          .y = y,
      };
  
@@ -1506,7 +1800,7 @@ index 5c280c7..ad2c65f 100644
      sc_sdl_set_window_size(screen->window, window_size);
      sc_sdl_set_window_position(screen->window, position);
  
-@@ -799,6 +845,7 @@ sc_screen_destroy(struct sc_screen *screen) {
+@@ -799,6 +846,7 @@ sc_screen_destroy(struct sc_screen *screen) {
      if (screen->disconnect_started) {
          sc_disconnect_destroy(&screen->disconnect);
      }
@@ -1514,7 +1808,7 @@ index 5c280c7..ad2c65f 100644
      sc_texture_destroy(&screen->tex);
      av_frame_free(&screen->frame);
  #ifdef SC_DISPLAY_FORCE_OPENGL_CORE_PROFILE
-@@ -827,18 +874,22 @@ resize_for_content(struct sc_screen *screen, struct sc_size old_content_size,
+@@ -827,18 +875,22 @@ resize_for_content(struct sc_screen *screen, struct sc_size old_content_size,
                     struct sc_size new_content_size) {
      assert(screen->video);
  
@@ -1540,7 +1834,7 @@ index 5c280c7..ad2c65f 100644
      sc_sdl_set_window_size(screen->window, target_size);
  }
  
-@@ -853,7 +904,9 @@ set_content_size(struct sc_screen *screen, struct sc_size new_content_size,
+@@ -853,7 +905,9 @@ set_content_size(struct sc_screen *screen, struct sc_size new_content_size,
          } else if (screen->flex_display) {
              // Force a display resize, the client cannot resize in fullscreen
              struct sc_size size = sc_sdl_get_window_size(screen->window);
@@ -1551,7 +1845,7 @@ index 5c280c7..ad2c65f 100644
          } else if (!screen->resize_pending) {
              // Store the windowed size to be able to compute the optimal size
              // once fullscreen/maximized/minimized are disabled
-@@ -1025,18 +1078,21 @@ sc_screen_resize_to_fit(struct sc_screen *screen) {
+@@ -1025,18 +1079,21 @@ sc_screen_resize_to_fit(struct sc_screen *screen) {
  
      struct sc_size window_size = sc_sdl_get_window_size(screen->window);
  
@@ -1579,7 +1873,7 @@ index 5c280c7..ad2c65f 100644
          }
          assert(x_offset >= 0 && y_offset >= 0);
          if (x_offset || y_offset) {
-@@ -1056,7 +1112,7 @@ sc_screen_resize_to_fit(struct sc_screen *screen) {
+@@ -1056,7 +1113,7 @@ sc_screen_resize_to_fit(struct sc_screen *screen) {
      struct sc_point point = sc_sdl_get_window_position(screen->window);
  
      struct sc_size optimal_size =
@@ -1588,7 +1882,7 @@ index 5c280c7..ad2c65f 100644
  
      // Center the window related to the device screen
      assert(optimal_size.width <= window_size.width);
-@@ -1067,7 +1123,7 @@ sc_screen_resize_to_fit(struct sc_screen *screen) {
+@@ -1067,7 +1124,7 @@ sc_screen_resize_to_fit(struct sc_screen *screen) {
          .y = point.y + (window_size.height - optimal_size.height) / 2,
      };
  
@@ -1597,7 +1891,7 @@ index 5c280c7..ad2c65f 100644
      sc_sdl_set_window_size(screen->window, optimal_size);
      sc_sdl_set_window_position(screen->window, new_position);
      LOGD("Resized to optimal size: %ux%u", optimal_size.width,
-@@ -1083,8 +1139,10 @@ sc_screen_resize_to_pixel_perfect(struct sc_screen *screen) {
+@@ -1083,8 +1140,10 @@ sc_screen_resize_to_pixel_perfect(struct sc_screen *screen) {
      }
  
      struct sc_size content_size = screen->content_size;
@@ -1610,7 +1904,7 @@ index 5c280c7..ad2c65f 100644
      LOGD("Resized to pixel-perfect: %ux%u", content_size.width,
                                              content_size.height);
  }
-@@ -1185,6 +1243,15 @@ sc_screen_handle_event(struct sc_screen *screen, const SDL_Event *event) {
+@@ -1185,6 +1244,15 @@ sc_screen_handle_event(struct sc_screen *screen, const SDL_Event *event) {
              return;
      }
  

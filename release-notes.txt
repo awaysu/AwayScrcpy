@@ -1,5 +1,5 @@
-第一版（Windows），以 scrcpy 4.0 為基礎。
-
-- 投影視窗頂端內建工具列：Screenshot（截圖存成 PNG）、Record（錄影存成 MP4）、Save Folder（設定存檔資料夾）
-- 安裝版不需系統管理員權限，另有免安裝 ZIP
-- 內含 adb，不需另外安裝 scrcpy
+- 工具列移到投影視窗底部
+- 新增 Open Folder：在檔案總管開啟存檔資料夾
+- 新增 Audio: Device／PC：切換聲音由裝置播放（預設）或轉到電腦播放，設定會記住
+- 錄影一律含聲音
+- 視窗較窄時按鈕改用短標籤
