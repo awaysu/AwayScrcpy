@@ -1,0 +1,24 @@
+# build outputs
+/build/
+/dist/
+/installer/
+/release/
+
+# upstream sources and downloaded dependencies (fetched by the build scripts)
+/scrcpy/
+/deps/dl/
+/deps/src/
+/deps/sysroot/
+
+# local tooling
+/.venv/
+__pycache__/
+/.claude/
+
+# legacy Python control panel (superseded by the built-in toolbar) and its config
+/away_scrcpy.py
+/away_scrcpy_config.json
+
+# never commit credentials
+*.env
+web_info.txt

@@ -1,0 +1,5 @@
+第一版（Windows），以 scrcpy 4.0 為基礎。
+
+- 投影視窗頂端內建工具列：Screenshot（截圖存成 PNG）、Record（錄影存成 MP4）、Save Folder（設定存檔資料夾）
+- 安裝版不需系統管理員權限，另有免安裝 ZIP
+- 內含 adb，不需另外安裝 scrcpy

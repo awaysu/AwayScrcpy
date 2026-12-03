@@ -1,0 +1,1657 @@
+diff --git a/app/meson.build b/app/meson.build
+index fd58098..e133353 100644
+--- a/app/meson.build
++++ b/app/meson.build
+@@ -1,6 +1,7 @@
+ src = [
+     'src/main.c',
+     'src/adb/adb.c',
++    'src/away_toolbar.c',
+     'src/adb/adb_device.c',
+     'src/adb/adb_parser.c',
+     'src/adb/adb_tunnel.c',
+@@ -141,6 +142,8 @@ endif
+ if host_machine.system() == 'windows'
+     dependencies += cc.find_library('mingw32')
+     dependencies += cc.find_library('ws2_32')
++    dependencies += cc.find_library('gdi32')
++    dependencies += cc.find_library('shell32')
+ endif
+ 
+ check_functions = [
+diff --git a/app/src/away_toolbar.c b/app/src/away_toolbar.c
+new file mode 100644
+index 0000000..639b8f6
+--- /dev/null
++++ b/app/src/away_toolbar.c
+@@ -0,0 +1,1171 @@
++#include "away_toolbar.h"
++
++#include <assert.h>
++#include <stdarg.h>
++#include <string.h>
++
++#ifndef _WIN32
++
++// Toolbar not implemented on this platform: always disabled
++
++void
++sc_away_toolbar_init(struct sc_away_toolbar *tb, SDL_Window *window,
++                     SDL_Renderer *renderer, const char *serial, bool enable) {
++    (void) window;
++    (void) renderer;
++    (void) serial;
++    (void) enable;
++    memset(tb, 0, sizeof(*tb));
++}
++
++void
++sc_away_toolbar_destroy(struct sc_away_toolbar *tb) {
++    (void) tb;
++}
++
++uint16_t
++sc_away_toolbar_height(const struct sc_away_toolbar *tb) {
++    (void) tb;
++    return 0;
++}
++
++void
++sc_away_toolbar_render(struct sc_away_toolbar *tb, float scale,
++                       int window_width) {
++    (void) tb;
++    (void) scale;
++    (void) window_width;
++}
++
++bool
++sc_away_toolbar_handle_event(struct sc_away_toolbar *tb,
++                             const SDL_Event *event) {
++    (void) tb;
++    (void) event;
++    return false;
++}
++
++#else // _WIN32
++
++#include "util/process.h" // includes winsock2.h before windows.h
++#include <shellapi.h>
++
++#include "adb/adb.h"
++#include "events.h"
++#include "util/command.h"
++#include "util/log.h"
++#include "util/str.h"
++
++#define BAR_H SC_AWAY_TOOLBAR_HEIGHT
++#define BTN_Y 6.f
++#define BTN_H 28.f
++#define BTN_GAP 6.f
++#define BTN_PAD 14.f
++#define BTN_MIN_W 64.f
++#define REC_DOT_R 5.f
++#define REC_DOT_GAP 7.f
++#define FONT_BUTTON 14.f
++#define FONT_STATUS 13.f
++#define STATUS_DURATION SC_TICK_FROM_SEC(5)
++#define RECORD_STOP_TIMEOUT_MS 15000
++
++#define FONT_FACE L"Microsoft JhengHei UI"
++
++struct away_msg {
++    bool error;
++    char *text; // allocated
++    char *path; // allocated, may be NULL
++};
++
++/* ------------------------------------------------------------------------ */
++/* helpers                                                                  */
++/* ------------------------------------------------------------------------ */
++
++static void
++set_status(struct sc_away_toolbar *tb, bool error, const char *fmt, ...) {
++    va_list ap;
++    va_start(ap, fmt);
++    SDL_vsnprintf(tb->status, sizeof(tb->status), fmt, ap);
++    va_end(ap);
++    tb->status_error = error;
++    tb->status_until = sc_tick_now() + STATUS_DURATION;
++    tb->dirty = true;
++    if (error) {
++        LOGW("[AwayScrcpy] %s", tb->status);
++    } else {
++        LOGI("[AwayScrcpy] %s", tb->status);
++    }
++}
++
++static bool
++push_msg(uint32_t type, bool error, char *text, char *path) {
++    struct away_msg *msg = SDL_malloc(sizeof(*msg));
++    if (!msg) {
++        SDL_free(text);
++        SDL_free(path);
++        return false;
++    }
++    msg->error = error;
++    msg->text = text;
++    msg->path = path;
++    bool ok = sc_push_event_impl(type, msg, "SC_EVENT_AWAY_*");
++    if (!ok) {
++        SDL_free(msg->text);
++        SDL_free(msg->path);
++        SDL_free(msg);
++    }
++    return ok;
++}
++
++static void
++free_msg(struct away_msg *msg) {
++    SDL_free(msg->text);
++    SDL_free(msg->path);
++    SDL_free(msg);
++}
++
++static bool
++ends_with_separator(const char *s) {
++    size_t len = strlen(s);
++    return len && (s[len - 1] == '\\' || s[len - 1] == '/');
++}
++
++// Return an allocated path "<save_dir>\<prefix>_<timestamp>.<ext>"
++static char *
++make_output_path(struct sc_away_toolbar *tb, const char *prefix,
++                 const char *ext) {
++    if (!SDL_CreateDirectory(tb->save_dir)) {
++        LOGW("Could not create directory %s: %s", tb->save_dir,
++             SDL_GetError());
++    }
++
++    SDL_Time now;
++    SDL_DateTime dt;
++    if (!SDL_GetCurrentTime(&now) || !SDL_TimeToDateTime(now, &dt, true)) {
++        memset(&dt, 0, sizeof(dt));
++    }
++
++    char *path;
++    int r = SDL_asprintf(&path, "%s%s%s_%04d%02d%02d_%02d%02d%02d_%03d.%s",
++                         tb->save_dir,
++                         ends_with_separator(tb->save_dir) ? "" : "\\",
++                         prefix, dt.year, dt.month, dt.day, dt.hour,
++                         dt.minute, dt.second, dt.nanosecond / 1000000, ext);
++    return r < 0 ? NULL : path;
++}
++
++static const char *
++basename_of(const char *path) {
++    const char *b = path;
++    for (const char *p = path; *p; ++p) {
++        if (*p == '\\' || *p == '/') {
++            b = p + 1;
++        }
++    }
++    return b;
++}
++
++static Sint64
++file_size(const char *path) {
++    SDL_PathInfo info;
++    if (!SDL_GetPathInfo(path, &info) || info.type != SDL_PATHTYPE_FILE) {
++        return -1;
++    }
++    return (Sint64) info.size;
++}
++
++/* ------------------------------------------------------------------------ */
++/* configuration                                                            */
++/* ------------------------------------------------------------------------ */
++
++static void
++load_config(struct sc_away_toolbar *tb) {
++    size_t size;
++    char *data = SDL_LoadFile(tb->config_path, &size);
++    if (!data) {
++        return;
++    }
++
++    static const char KEY[] = "save_dir=";
++    char *line = data;
++    while (line && *line) {
++        char *next = strchr(line, '\n');
++        if (next) {
++            *next++ = '\0';
++        }
++        size_t len = strlen(line);
++        if (len && line[len - 1] == '\r') {
++            line[len - 1] = '\0';
++        }
++        if (!strncmp(line, KEY, sizeof(KEY) - 1) && line[sizeof(KEY) - 1]) {
++            char *dir = SDL_strdup(line + sizeof(KEY) - 1);
++            if (dir) {
++                SDL_free(tb->save_dir);
++                tb->save_dir = dir;
++            }
++        }
++        line = next;
++    }
++    SDL_free(data);
++}
++
++static void
++save_config(struct sc_away_toolbar *tb) {
++    char *content;
++    int len = SDL_asprintf(&content, "save_dir=%s\n", tb->save_dir);
++    if (len < 0) {
++        return;
++    }
++    if (!SDL_SaveFile(tb->config_path, content, len)) {
++        LOGW("Could not save config %s: %s", tb->config_path, SDL_GetError());
++    }
++    SDL_free(content);
++}
++
++static char *
++default_save_dir(void) {
++    const char *pictures = SDL_GetUserFolder(SDL_FOLDER_PICTURES);
++    if (!pictures) {
++        pictures = SDL_GetUserFolder(SDL_FOLDER_HOME);
++    }
++    if (!pictures) {
++        return SDL_strdup(".");
++    }
++    char *dir;
++    int r = SDL_asprintf(&dir, "%s%sAwayScrcpy", pictures,
++                         ends_with_separator(pictures) ? "" : "\\");
++    return r < 0 ? NULL : dir;
++}
++
++/* ------------------------------------------------------------------------ */
++/* text rendering (GDI, so that CJK characters are supported)               */
++/* ------------------------------------------------------------------------ */
++
++static SDL_Texture *
++create_text_texture(SDL_Renderer *renderer, const char *utf8, int px,
++                    int *out_w, int *out_h) {
++    wchar_t *ws = sc_str_to_wchars(utf8);
++    if (!ws) {
++        return NULL;
++    }
++    int len = (int) wcslen(ws);
++
++    SDL_Texture *tex = NULL;
++    HDC dc = CreateCompatibleDC(NULL);
++    // ANTIALIASED_QUALITY (grayscale) rather than ClearType: the coverage is
++    // converted to an alpha channel, so color fringes must be avoided
++    HFONT font = CreateFontW(-px, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
++                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
++                             CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
++                             DEFAULT_PITCH, FONT_FACE);
++    if (!dc || !font) {
++        goto end;
++    }
++    HGDIOBJ old_font = SelectObject(dc, font);
++
++    SIZE sz;
++    if (!len || !GetTextExtentPoint32W(dc, ws, len, &sz) || sz.cx <= 0
++            || sz.cy <= 0) {
++        SelectObject(dc, old_font);
++        goto end;
++    }
++
++    BITMAPINFO bi;
++    memset(&bi, 0, sizeof(bi));
++    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
++    bi.bmiHeader.biWidth = sz.cx;
++    bi.bmiHeader.biHeight = -sz.cy; // top-down
++    bi.bmiHeader.biPlanes = 1;
++    bi.bmiHeader.biBitCount = 32;
++    bi.bmiHeader.biCompression = BI_RGB;
++
++    void *bits = NULL;
++    HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
++    if (!bmp || !bits) {
++        SelectObject(dc, old_font);
++        goto end;
++    }
++    HGDIOBJ old_bmp = SelectObject(dc, bmp);
++
++    memset(bits, 0, (size_t) sz.cx * sz.cy * 4);
++    SetBkMode(dc, TRANSPARENT);
++    SetTextColor(dc, RGB(255, 255, 255));
++    TextOutW(dc, 0, 0, ws, len);
++    GdiFlush();
++
++    // White text with the glyph coverage as alpha
++    uint32_t *p = bits;
++    for (size_t i = 0; i < (size_t) sz.cx * sz.cy; ++i) {
++        uint32_t a = (p[i] >> 8) & 0xFF;
++        p[i] = (a << 24) | 0xFFFFFF;
++    }
++
++    SDL_Surface *surface = SDL_CreateSurfaceFrom(sz.cx, sz.cy,
++                                                 SDL_PIXELFORMAT_ARGB8888,
++                                                 bits, sz.cx * 4);
++    if (surface) {
++        tex = SDL_CreateTextureFromSurface(renderer, surface);
++        SDL_DestroySurface(surface);
++        if (tex) {
++            SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
++            *out_w = sz.cx;
++            *out_h = sz.cy;
++        }
++    }
++
++    SelectObject(dc, old_bmp);
++    SelectObject(dc, old_font);
++    DeleteObject(bmp);
++end:
++    if (font) {
++        DeleteObject(font);
++    }
++    if (dc) {
++        DeleteDC(dc);
++    }
++    free(ws);
++    return tex;
++}
++
++// Return the cached label texture, re-created if the text or size changed
++static struct sc_away_label *
++get_label(struct sc_away_toolbar *tb, enum sc_away_hit idx, const char *text,
++          int px) {
++    struct sc_away_label *label = &tb->labels[idx];
++    if (label->tex && label->px == px && !strcmp(label->text, text)) {
++        return label;
++    }
++    if (label->tex) {
++        SDL_DestroyTexture(label->tex);
++        label->tex = NULL;
++    }
++    SDL_strlcpy(label->text, text, sizeof(label->text));
++    label->px = px;
++    label->tex = create_text_texture(tb->renderer, text, px, &label->w,
++                                     &label->h);
++    return label;
++}
++
++/* ------------------------------------------------------------------------ */
++/* screenshot                                                               */
++/* ------------------------------------------------------------------------ */
++
++struct shot_job {
++    char *serial;
++    char *path;
++};
++
++static int SDLCALL
++run_screenshot(void *data) {
++    struct shot_job *job = data;
++    bool ok = false;
++    char *err = NULL;
++
++    const char *const argv[] = {sc_adb_get_executable(), "-s", job->serial,
++                                "exec-out", "screencap", "-p", NULL};
++    sc_pid pid;
++    sc_pipe pout;
++    enum sc_process_result r =
++        sc_process_execute_p(argv, &pid, SC_PROCESS_NO_STDERR, NULL, &pout,
++                             NULL);
++    if (r != SC_PROCESS_SUCCESS) {
++        err = SDL_strdup("cannot run adb");
++        goto end;
++    }
++
++    SDL_IOStream *io = SDL_IOFromFile(job->path, "wb");
++    if (!io) {
++        SDL_asprintf(&err, "cannot write file: %s", SDL_GetError());
++        sc_pipe_close(pout);
++        sc_process_wait(pid, true);
++        goto end;
++    }
++
++    char buf[64 * 1024];
++    size_t total = 0;
++    bool png = false;
++    bool write_ok = true;
++    ssize_t n;
++    while ((n = sc_pipe_read(pout, buf, sizeof(buf))) > 0) {
++        if (!total) {
++            png = n >= 4 && !memcmp(buf, "\x89PNG", 4);
++        }
++        if (SDL_WriteIO(io, buf, n) != (size_t) n) {
++            write_ok = false;
++            break;
++        }
++        total += n;
++    }
++    sc_pipe_close(pout);
++    sc_exit_code code = sc_process_wait(pid, true);
++    bool close_ok = SDL_CloseIO(io);
++
++    ok = code == 0 && png && write_ok && close_ok;
++    if (!ok) {
++        SDL_RemovePath(job->path);
++        err = SDL_strdup(code != 0 ? "adb screencap failed"
++                                   : "invalid screenshot data or write error");
++    }
++
++end:
++    if (ok) {
++        char *text;
++        if (SDL_asprintf(&text, "Screenshot saved: %s", basename_of(job->path)) < 0) {
++            text = NULL;
++        }
++        push_msg(SC_EVENT_AWAY_SCREENSHOT_DONE, false, text, job->path);
++    } else {
++        char *text;
++        if (SDL_asprintf(&text, "Screenshot failed: %s", err ? err : "") < 0) {
++            text = NULL;
++        }
++        SDL_free(job->path);
++        push_msg(SC_EVENT_AWAY_SCREENSHOT_DONE, true, text, NULL);
++    }
++    SDL_free(err);
++    SDL_free(job->serial);
++    SDL_free(job);
++    return 0;
++}
++
++static void
++start_screenshot(struct sc_away_toolbar *tb) {
++    if (tb->screenshot_busy) {
++        return;
++    }
++    struct shot_job *job = SDL_malloc(sizeof(*job));
++    if (!job) {
++        return;
++    }
++    job->serial = SDL_strdup(tb->serial);
++    job->path = make_output_path(tb, "screenshot", "png");
++    if (!job->serial || !job->path) {
++        goto error;
++    }
++
++    SDL_Thread *thread =
++        SDL_CreateThread(run_screenshot, "away-screenshot", job);
++    if (!thread) {
++        set_status(tb, true, "Screenshot failed: cannot create thread");
++        goto error;
++    }
++    SDL_DetachThread(thread);
++    tb->screenshot_busy = true;
++    tb->dirty = true;
++    return;
++
++error:
++    SDL_free(job->serial);
++    SDL_free(job->path);
++    SDL_free(job);
++}
++
++/* ------------------------------------------------------------------------ */
++/* recording (child "scrcpy --no-window --record=...")                      */
++/* ------------------------------------------------------------------------ */
++
++static void
++ensure_console(void) {
++    // GenerateConsoleCtrlEvent() only works for processes sharing the console
++    // of the caller. If we have no console, create a hidden one, which will be
++    // inherited by the child process.
++    if (!GetConsoleWindow()) {
++        if (AllocConsole()) {
++            HWND hwnd = GetConsoleWindow();
++            if (hwnd) {
++                ShowWindow(hwnd, SW_HIDE);
++            }
++        }
++    }
++}
++
++static bool
++start_record(struct sc_away_toolbar *tb) {
++    assert(!tb->rec_process);
++
++    char *path = make_output_path(tb, "record", "mp4");
++    if (!path) {
++        return false;
++    }
++
++    wchar_t exe_w[MAX_PATH * 2];
++    DWORD exe_len = GetModuleFileNameW(NULL, exe_w, MAX_PATH * 2);
++    char *exe = exe_len ? sc_str_from_wchars(exe_w) : NULL;
++    char *serial_arg = NULL;
++    char *record_arg = NULL;
++    char *cmd = NULL;
++    wchar_t *cmd_w = NULL;
++    wchar_t *log_w = NULL;
++    HANDLE log = INVALID_HANDLE_VALUE;
++    LPPROC_THREAD_ATTRIBUTE_LIST attrs = NULL;
++    bool attrs_initialized = false;
++    bool ok = false;
++
++    STARTUPINFOEXW si;
++    memset(&si, 0, sizeof(si));
++    si.StartupInfo.cb = sizeof(si);
++
++    if (!exe || SDL_asprintf(&serial_arg, "--serial=%s", tb->serial) < 0
++             || SDL_asprintf(&record_arg, "--record=%s", path) < 0) {
++        goto end;
++    }
++
++    const char *const argv[] = {exe, serial_arg, "--no-window", record_arg,
++                                NULL};
++    cmd = sc_command_serialize_windows(argv);
++    cmd_w = cmd ? sc_str_to_wchars(cmd) : NULL;
++    log_w = sc_str_to_wchars(tb->record_log_path);
++    if (!cmd_w || !log_w) {
++        goto end;
++    }
++
++    // The child output goes to a log file (useful on failure)
++    SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, TRUE};
++    log = CreateFileW(log_w, GENERIC_WRITE, FILE_SHARE_READ, &sa,
++                      CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
++
++    DWORD flags = CREATE_NEW_PROCESS_GROUP;
++    BOOL inherit = FALSE;
++    if (log != INVALID_HANDLE_VALUE) {
++        // Only inherit the log handle
++        SIZE_T size = 0;
++        InitializeProcThreadAttributeList(NULL, 1, 0, &size);
++        attrs = malloc(size);
++        attrs_initialized =
++            attrs && InitializeProcThreadAttributeList(attrs, 1, 0, &size);
++        if (attrs_initialized && UpdateProcThreadAttribute(attrs, 0,
++                                             PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
++                                             &log, sizeof(log), NULL, NULL)) {
++            si.lpAttributeList = attrs;
++            si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
++            si.StartupInfo.hStdOutput = log;
++            si.StartupInfo.hStdError = log;
++            flags |= EXTENDED_STARTUPINFO_PRESENT;
++            inherit = TRUE;
++        }
++    }
++
++    ensure_console();
++
++    PROCESS_INFORMATION pi;
++    if (!CreateProcessW(NULL, cmd_w, NULL, NULL, inherit, flags, NULL, NULL,
++                        &si.StartupInfo, &pi)) {
++        LOGE("CreateProcessW() error %lu", (unsigned long) GetLastError());
++        goto end;
++    }
++    CloseHandle(pi.hThread);
++
++    tb->rec_process = pi.hProcess;
++    tb->rec_pid = pi.dwProcessId;
++    tb->rec_start = sc_tick_now();
++    tb->rec_file = path;
++    path = NULL; // owned by tb
++    ok = true;
++
++end:
++    if (attrs_initialized) {
++        DeleteProcThreadAttributeList(attrs);
++    }
++    free(attrs);
++    if (log != INVALID_HANDLE_VALUE) {
++        CloseHandle(log);
++    }
++    free(cmd_w);
++    free(log_w);
++    free(cmd);
++    free(exe);
++    SDL_free(serial_arg);
++    SDL_free(record_arg);
++    SDL_free(path);
++    return ok;
++}
++
++// Build the result message for a finished recording (takes ownership of path)
++static void
++push_record_result(char *path, DWORD exit_code, bool unexpected,
++                   const char *log_path) {
++    Sint64 size = file_size(path);
++    char *text;
++    int r;
++    bool error = size <= 0 || unexpected;
++    if (size > 0 && !unexpected) {
++        r = SDL_asprintf(&text, "Recording saved: %s", basename_of(path));
++    } else if (size > 0) {
++        r = SDL_asprintf(&text, "Recording interrupted (partial file saved): %s",
++                         basename_of(path));
++    } else {
++        r = SDL_asprintf(&text, "Recording failed (code %lu), see %s",
++                         (unsigned long) exit_code, log_path);
++        SDL_RemovePath(path);
++        SDL_free(path);
++        path = NULL;
++    }
++    push_msg(SC_EVENT_AWAY_RECORD_DONE, error, r < 0 ? NULL : text, path);
++}
++
++struct stop_job {
++    HANDLE process; // duplicated handle, owned by the job
++    DWORD pid;
++    char *path;
++    char *log_path;
++};
++
++// Ask the child scrcpy to stop (like Ctrl+Break), so that it finalizes the MP4
++// file, then wait for it
++static DWORD
++stop_and_wait(HANDLE process, DWORD pid) {
++    if (!GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid)) {
++        LOGW("GenerateConsoleCtrlEvent() error %lu",
++             (unsigned long) GetLastError());
++    }
++    if (WaitForSingleObject(process, RECORD_STOP_TIMEOUT_MS) != WAIT_OBJECT_0) {
++        LOGW("Recorder did not stop, killing it");
++        TerminateProcess(process, 1);
++        WaitForSingleObject(process, INFINITE);
++    }
++    DWORD code = 1;
++    GetExitCodeProcess(process, &code);
++    return code;
++}
++
++static int SDLCALL
++run_stop_record(void *data) {
++    struct stop_job *job = data;
++    DWORD code = stop_and_wait(job->process, job->pid);
++    CloseHandle(job->process);
++    push_record_result(job->path, code, false, job->log_path);
++    SDL_free(job->log_path);
++    SDL_free(job);
++    return 0;
++}
++
++static void
++stop_record(struct sc_away_toolbar *tb) {
++    assert(tb->rec_process && !tb->rec_stopping);
++
++    struct stop_job *job = SDL_malloc(sizeof(*job));
++    if (!job) {
++        return;
++    }
++    if (!DuplicateHandle(GetCurrentProcess(), tb->rec_process,
++                         GetCurrentProcess(), &job->process, 0, FALSE,
++                         DUPLICATE_SAME_ACCESS)) {
++        SDL_free(job);
++        return;
++    }
++    job->pid = tb->rec_pid;
++    job->path = SDL_strdup(tb->rec_file);
++    job->log_path = SDL_strdup(tb->record_log_path);
++
++    SDL_Thread *thread = SDL_CreateThread(run_stop_record, "away-rec-stop",
++                                          job);
++    if (!thread) {
++        CloseHandle(job->process);
++        SDL_free(job->path);
++        SDL_free(job->log_path);
++        SDL_free(job);
++        return;
++    }
++    SDL_DetachThread(thread);
++    tb->rec_stopping = true;
++    tb->dirty = true;
++}
++
++static void
++clear_record_state(struct sc_away_toolbar *tb) {
++    if (tb->rec_process) {
++        CloseHandle(tb->rec_process);
++    }
++    tb->rec_process = NULL;
++    tb->rec_pid = 0;
++    tb->rec_stopping = false;
++    SDL_free(tb->rec_file);
++    tb->rec_file = NULL;
++    tb->dirty = true;
++}
++
++/* ------------------------------------------------------------------------ */
++/* save folder                                                              */
++/* ------------------------------------------------------------------------ */
++
++static void SDLCALL
++on_folder_selected(void *userdata, const char *const *filelist, int filter) {
++    (void) userdata;
++    (void) filter;
++    if (!filelist) {
++        char *text;
++        if (SDL_asprintf(&text, "Cannot open folder dialog: %s",
++                         SDL_GetError()) < 0) {
++            text = NULL;
++        }
++        push_msg(SC_EVENT_AWAY_FOLDER_SELECTED, true, text, NULL);
++    } else {
++        // filelist[0] == NULL if canceled
++        char *path = filelist[0] ? SDL_strdup(filelist[0]) : NULL;
++        push_msg(SC_EVENT_AWAY_FOLDER_SELECTED, false, NULL, path);
++    }
++}
++
++static void
++open_save_dir(struct sc_away_toolbar *tb) {
++    SDL_CreateDirectory(tb->save_dir);
++    wchar_t *dir = sc_str_to_wchars(tb->save_dir);
++    if (dir) {
++        ShellExecuteW(NULL, L"open", dir, NULL, NULL, SW_SHOWNORMAL);
++        free(dir);
++    }
++}
++
++/* ------------------------------------------------------------------------ */
++/* events                                                                   */
++/* ------------------------------------------------------------------------ */
++
++static Uint32 SDLCALL
++on_timer(void *userdata, SDL_TimerID id, Uint32 interval) {
++    (void) userdata;
++    (void) id;
++    SDL_Event event = {.user = {.type = SC_EVENT_AWAY_TICK}};
++    SDL_PushEvent(&event); // ignore failure
++    return interval;
++}
++
++static void
++on_tick(struct sc_away_toolbar *tb) {
++    if (tb->rec_process) {
++        // update the elapsed time
++        tb->dirty = true;
++
++        if (!tb->rec_stopping
++                && WaitForSingleObject(tb->rec_process, 0) == WAIT_OBJECT_0) {
++            // the recorder exited by itself (device disconnected, error...)
++            DWORD code = 1;
++            GetExitCodeProcess(tb->rec_process, &code);
++            char *path = tb->rec_file;
++            tb->rec_file = NULL;
++            clear_record_state(tb);
++            push_record_result(path, code, true, tb->record_log_path);
++        }
++    }
++
++    if (tb->status_until && sc_tick_now() >= tb->status_until) {
++        tb->status_until = 0;
++        tb->dirty = true;
++    }
++}
++
++static void
++activate(struct sc_away_toolbar *tb, enum sc_away_hit hit) {
++    switch (hit) {
++        case SC_AWAY_HIT_SCREENSHOT:
++            start_screenshot(tb);
++            break;
++        case SC_AWAY_HIT_RECORD:
++            if (tb->rec_stopping) {
++                break;
++            }
++            if (tb->rec_process) {
++                stop_record(tb);
++            } else if (start_record(tb)) {
++                set_status(tb, false, "Recording: %s", basename_of(tb->rec_file));
++                tb->status_until = 0; // the record button shows the state
++            } else {
++                set_status(tb, true, "Cannot start recording");
++            }
++            break;
++        case SC_AWAY_HIT_FOLDER:
++            if (!tb->folder_dialog_open) {
++                tb->folder_dialog_open = true;
++                SDL_CreateDirectory(tb->save_dir);
++                SDL_ShowOpenFolderDialog(on_folder_selected, NULL, tb->window,
++                                         tb->save_dir, false);
++            }
++            break;
++        case SC_AWAY_HIT_STATUS:
++            open_save_dir(tb);
++            break;
++        default:
++            break;
++    }
++}
++
++// window coordinates per dp (the window coordinates are not scaled by SDL on
++// Windows, so apply the display scale, e.g. 1.5 at 150%)
++static float
++ui_scale(const struct sc_away_toolbar *tb) {
++    float ds = SDL_GetWindowDisplayScale(tb->window);
++    float pd = SDL_GetWindowPixelDensity(tb->window);
++    if (ds <= 0) {
++        ds = 1;
++    }
++    if (pd <= 0) {
++        pd = 1;
++    }
++    return ds / pd;
++}
++
++static enum sc_away_hit
++hit_test(struct sc_away_toolbar *tb, float x, float y) {
++    if (y < 0 || y >= sc_away_toolbar_height(tb)) {
++        return SC_AWAY_HIT_NONE;
++    }
++    for (int i = 0; i < SC_AWAY_HIT_COUNT; ++i) {
++        SDL_FRect *r = &tb->hit_rects[i];
++        if (x >= r->x && x < r->x + r->w && y >= r->y && y < r->y + r->h) {
++            return i;
++        }
++    }
++    return SC_AWAY_HIT_NONE;
++}
++
++static void
++set_hover(struct sc_away_toolbar *tb, enum sc_away_hit hover) {
++    if (tb->hover != hover) {
++        tb->hover = hover;
++        tb->dirty = true;
++    }
++}
++
++bool
++sc_away_toolbar_handle_event(struct sc_away_toolbar *tb,
++                             const SDL_Event *event) {
++    if (!tb->enabled) {
++        return false;
++    }
++
++    switch (event->type) {
++        case SC_EVENT_AWAY_TICK:
++            on_tick(tb);
++            return true;
++        case SC_EVENT_AWAY_SCREENSHOT_DONE: {
++            struct away_msg *msg = event->user.data1;
++            tb->screenshot_busy = false;
++            set_status(tb, msg->error, "%s", msg->text ? msg->text : "");
++            free_msg(msg);
++            return true;
++        }
++        case SC_EVENT_AWAY_RECORD_DONE: {
++            struct away_msg *msg = event->user.data1;
++            if (tb->rec_stopping) {
++                clear_record_state(tb);
++            }
++            set_status(tb, msg->error, "%s", msg->text ? msg->text : "");
++            free_msg(msg);
++            return true;
++        }
++        case SC_EVENT_AWAY_FOLDER_SELECTED: {
++            struct away_msg *msg = event->user.data1;
++            tb->folder_dialog_open = false;
++            if (msg->path) {
++                SDL_free(tb->save_dir);
++                tb->save_dir = msg->path;
++                msg->path = NULL;
++                save_config(tb);
++                set_status(tb, false, "Save folder: %s", tb->save_dir);
++            } else if (msg->text) {
++                set_status(tb, true, "%s", msg->text);
++            }
++            free_msg(msg);
++            return true;
++        }
++        case SDL_EVENT_WINDOW_MOUSE_LEAVE:
++            set_hover(tb, SC_AWAY_HIT_NONE);
++            return false;
++        default:
++            break;
++    }
++
++    // Mouse events: in relative mode (captured mouse), let scrcpy handle them
++    if (SDL_GetWindowRelativeMouseMode(tb->window)) {
++        return false;
++    }
++
++    switch (event->type) {
++        case SDL_EVENT_MOUSE_MOTION: {
++            float x = event->motion.x;
++            float y = event->motion.y;
++            set_hover(tb, hit_test(tb, x, y));
++            if (tb->press_active) {
++                return true;
++            }
++            // Consume hover inside the toolbar, but not a drag started in the
++            // device content
++            return y < sc_away_toolbar_height(tb) && !event->motion.state;
++        }
++        case SDL_EVENT_MOUSE_BUTTON_DOWN:
++            if (event->button.y >= sc_away_toolbar_height(tb)
++                    || tb->press_active) {
++                return tb->press_active;
++            }
++            tb->press_active = true;
++            tb->pressed = event->button.button == SDL_BUTTON_LEFT
++                        ? hit_test(tb, event->button.x, event->button.y)
++                        : SC_AWAY_HIT_NONE;
++            tb->dirty = true;
++            return true;
++        case SDL_EVENT_MOUSE_BUTTON_UP: {
++            if (!tb->press_active) {
++                return false;
++            }
++            if (SDL_GetMouseState(NULL, NULL)) {
++                // other buttons still pressed
++                return true;
++            }
++            enum sc_away_hit hit =
++                hit_test(tb, event->button.x, event->button.y);
++            enum sc_away_hit pressed = tb->pressed;
++            tb->press_active = false;
++            tb->pressed = SC_AWAY_HIT_NONE;
++            tb->dirty = true;
++            if (event->button.button == SDL_BUTTON_LEFT
++                    && pressed != SC_AWAY_HIT_NONE && hit == pressed) {
++                activate(tb, hit);
++            }
++            return true;
++        }
++        case SDL_EVENT_MOUSE_WHEEL:
++            return event->wheel.mouse_y < sc_away_toolbar_height(tb);
++        default:
++            return false;
++    }
++}
++
++/* ------------------------------------------------------------------------ */
++/* rendering                                                                */
++/* ------------------------------------------------------------------------ */
++
++static void
++set_color(SDL_Renderer *r, uint32_t rgb) {
++    SDL_SetRenderDrawColor(r, (rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF,
++                           rgb & 0xFF, 0xFF);
++}
++
++static void
++fill(SDL_Renderer *r, float scale, float x, float y, float w, float h) {
++    SDL_FRect rect = {x * scale, y * scale, w * scale, h * scale};
++    SDL_RenderFillRect(r, &rect);
++}
++
++static void
++fill_circle(SDL_Renderer *r, float scale, float cx, float cy, float radius) {
++    float pcx = cx * scale;
++    float pcy = cy * scale;
++    float pr = radius * scale;
++    for (int dy = (int) -pr; dy <= (int) pr; ++dy) {
++        float half = SDL_sqrtf(pr * pr - (float) dy * dy);
++        SDL_FRect row = {pcx - half, pcy + dy, 2 * half, 1};
++        SDL_RenderFillRect(r, &row);
++    }
++}
++
++static void
++draw_label(SDL_Renderer *r, struct sc_away_label *label, float px_x,
++           float px_center_y, uint32_t rgb) {
++    if (!label->tex) {
++        return;
++    }
++    SDL_SetTextureColorMod(label->tex, (rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF,
++                           rgb & 0xFF);
++    SDL_FRect dst = {(int) px_x, (int) (px_center_y - label->h / 2.f),
++                     label->w, label->h};
++    SDL_RenderTexture(r, label->tex, NULL, &dst);
++}
++
++void
++sc_away_toolbar_render(struct sc_away_toolbar *tb, float scale,
++                       int window_width) {
++    if (!tb->enabled) {
++        return;
++    }
++
++    SDL_Renderer *r = tb->renderer;
++    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
++
++    // Layout constants are in dp: ui converts dp to window coordinates, and
++    // scale (pixel density) converts window coordinates to pixels
++    float ui = ui_scale(tb);
++    float s = ui * scale; // dp -> pixels
++    float width_dp = window_width / ui;
++    float bar_dp = sc_away_toolbar_height(tb) / ui;
++
++    // background
++    set_color(r, 0x1F1F23);
++    fill(r, s, 0, 0, width_dp, bar_dp);
++    set_color(r, 0x38383F);
++    fill(r, s, 0, bar_dp - 1 / s, width_dp, 1 / s);
++
++    int btn_px = (int) (FONT_BUTTON * s + 0.5f);
++    int status_px = (int) (FONT_STATUS * s + 0.5f);
++    bool recording = tb->rec_process != NULL;
++
++    char rec_text[64];
++    if (tb->rec_stopping) {
++        SDL_strlcpy(rec_text, "Saving...", sizeof(rec_text));
++    } else if (recording) {
++        unsigned secs = (unsigned) ((sc_tick_now() - tb->rec_start)
++                                    / SC_TICK_FROM_SEC(1));
++        SDL_snprintf(rec_text, sizeof(rec_text), "Stop %02u:%02u",
++                     secs / 60, secs % 60);
++    } else {
++        SDL_strlcpy(rec_text, "Record", sizeof(rec_text));
++    }
++
++    const char *texts[3] = {
++        tb->screenshot_busy ? "Capturing..." : "Screenshot",
++        rec_text,
++        "Save Folder",
++    };
++
++    float x = 8;
++    for (int i = 0; i < 3; ++i) {
++        struct sc_away_label *label = get_label(tb, i, texts[i], btn_px);
++        float text_w = label->tex ? label->w / s : 0;
++        float content_w = text_w;
++        if (i == SC_AWAY_HIT_RECORD && !tb->rec_stopping) {
++            content_w += 2 * REC_DOT_R + REC_DOT_GAP;
++        }
++        float w = SDL_max(content_w + 2 * BTN_PAD, BTN_MIN_W);
++
++        bool disabled = (i == SC_AWAY_HIT_SCREENSHOT && tb->screenshot_busy)
++                     || (i == SC_AWAY_HIT_RECORD && tb->rec_stopping);
++        uint32_t bg = 0x2E2E35;
++        if (i == SC_AWAY_HIT_RECORD && recording) {
++            bg = 0x5C2020;
++        }
++        if (!disabled && tb->hover == i) {
++            bg = tb->pressed == i ? 0x50505C : (bg == 0x5C2020 ? 0x742828
++                                                               : 0x3E3E47);
++        }
++        set_color(r, bg);
++        fill(r, s, x, BTN_Y, w, BTN_H);
++
++        float cx = x + (w - content_w) / 2;
++        float cy = BTN_Y + BTN_H / 2;
++        if (i == SC_AWAY_HIT_RECORD && !tb->rec_stopping) {
++            set_color(r, recording ? 0xFFFFFF : 0xE53935);
++            if (recording) {
++                // "stop" square
++                fill(r, s, cx, cy - REC_DOT_R, 2 * REC_DOT_R, 2 * REC_DOT_R);
++            } else {
++                fill_circle(r, s, cx + REC_DOT_R, cy, REC_DOT_R);
++            }
++            cx += 2 * REC_DOT_R + REC_DOT_GAP;
++        }
++        draw_label(r, label, cx * s, cy * s,
++                   disabled ? 0x8A8A92 : 0xF0F0F0);
++
++        tb->hit_rects[i] =
++            (SDL_FRect) {x * ui, BTN_Y * ui, w * ui, BTN_H * ui};
++        x += w + BTN_GAP;
++    }
++
++    // status text (clipped to the remaining space; click opens the folder)
++    float sx = x + 6;
++    float sw = width_dp - sx - 8;
++    const char *status = tb->status_until || recording ? tb->status
++                                                       : tb->save_dir;
++    uint32_t color = !tb->status_until && !recording ? 0x9A9AA2
++                   : tb->status_error ? 0xFF8A80 : 0x9CD69C;
++    if (sw > 0) {
++        struct sc_away_label *label =
++            get_label(tb, SC_AWAY_HIT_STATUS, status, status_px);
++        SDL_Rect clip = {(int) (sx * s), 0, (int) (sw * s),
++                         (int) (bar_dp * s)};
++        SDL_SetRenderClipRect(r, &clip);
++        draw_label(r, label, sx * s, bar_dp / 2.f * s,
++                   tb->hover == SC_AWAY_HIT_STATUS ? 0xFFFFFF : color);
++        SDL_SetRenderClipRect(r, NULL);
++        float lw = label->tex ? SDL_min(label->w / s, sw) : 0;
++        tb->hit_rects[SC_AWAY_HIT_STATUS] =
++            (SDL_FRect) {sx * ui, 0, lw * ui, bar_dp * ui};
++    } else {
++        tb->hit_rects[SC_AWAY_HIT_STATUS] = (SDL_FRect) {0, 0, 0, 0};
++    }
++}
++
++/* ------------------------------------------------------------------------ */
++/* lifecycle                                                                */
++/* ------------------------------------------------------------------------ */
++
++uint16_t
++sc_away_toolbar_height(const struct sc_away_toolbar *tb) {
++    return tb->enabled ? (uint16_t) (BAR_H * ui_scale(tb) + 0.5f) : 0;
++}
++
++void
++sc_away_toolbar_init(struct sc_away_toolbar *tb, SDL_Window *window,
++                     SDL_Renderer *renderer, const char *serial, bool enable) {
++    memset(tb, 0, sizeof(*tb));
++    tb->hover = SC_AWAY_HIT_NONE;
++    tb->pressed = SC_AWAY_HIT_NONE;
++
++    if (!enable || !serial) {
++        return;
++    }
++
++    tb->window = window;
++    tb->renderer = renderer;
++    tb->serial = SDL_strdup(serial);
++
++    char *pref = SDL_GetPrefPath(NULL, "AwayScrcpy");
++    if (!pref || !tb->serial
++            || SDL_asprintf(&tb->config_path, "%sconfig.txt", pref) < 0
++            || SDL_asprintf(&tb->record_log_path, "%srecord.log", pref) < 0) {
++        LOGW("AwayScrcpy toolbar disabled (initialization failed)");
++        SDL_free(pref);
++        sc_away_toolbar_destroy(tb);
++        memset(tb, 0, sizeof(*tb));
++        return;
++    }
++    SDL_free(pref);
++
++    tb->save_dir = default_save_dir();
++    load_config(tb);
++    if (!tb->save_dir) {
++        tb->save_dir = SDL_strdup(".");
++    }
++
++    tb->timer = SDL_AddTimer(500, on_timer, NULL);
++    tb->enabled = true;
++    LOGI("AwayScrcpy toolbar enabled, save folder: %s", tb->save_dir);
++}
++
++void
++sc_away_toolbar_destroy(struct sc_away_toolbar *tb) {
++    if (tb->timer) {
++        SDL_RemoveTimer(tb->timer);
++        tb->timer = 0;
++    }
++
++    if (tb->rec_process) {
++        // Do not lose the recording on exit: stop it gracefully
++        if (!tb->rec_stopping) {
++            LOGI("Stopping recording...");
++            stop_and_wait(tb->rec_process, tb->rec_pid);
++        } else {
++            WaitForSingleObject(tb->rec_process, RECORD_STOP_TIMEOUT_MS);
++        }
++        if (tb->rec_file) {
++            LOGI("Recording saved: %s", tb->rec_file);
++        }
++        clear_record_state(tb);
++    }
++
++    for (int i = 0; i < SC_AWAY_HIT_COUNT; ++i) {
++        if (tb->labels[i].tex) {
++            SDL_DestroyTexture(tb->labels[i].tex);
++            tb->labels[i].tex = NULL;
++        }
++    }
++
++    SDL_free(tb->serial);
++    SDL_free(tb->save_dir);
++    SDL_free(tb->config_path);
++    SDL_free(tb->record_log_path);
++    tb->serial = NULL;
++    tb->save_dir = NULL;
++    tb->config_path = NULL;
++    tb->record_log_path = NULL;
++    tb->enabled = false;
++}
++
++#endif // _WIN32
+diff --git a/app/src/away_toolbar.h b/app/src/away_toolbar.h
+new file mode 100644
+index 0000000..5af3c52
+--- /dev/null
++++ b/app/src/away_toolbar.h
+@@ -0,0 +1,99 @@
++#ifndef SC_AWAY_TOOLBAR_H
++#define SC_AWAY_TOOLBAR_H
++
++// AwayScrcpy: toolbar drawn at the top of the scrcpy window, with three
++// buttons: screenshot, record (start/stop) and save folder selection.
++//
++// Only implemented on Windows; on other platforms the toolbar is disabled
++// (height 0) and scrcpy behaves exactly as upstream.
++
++#include "common.h"
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <SDL3/SDL.h>
++
++#include "util/tick.h"
++
++#define SC_AWAY_TOOLBAR_HEIGHT 40 // in window coordinates
++
++enum sc_away_hit {
++    SC_AWAY_HIT_NONE = -1,
++    SC_AWAY_HIT_SCREENSHOT = 0,
++    SC_AWAY_HIT_RECORD,
++    SC_AWAY_HIT_FOLDER,
++    SC_AWAY_HIT_STATUS, // click on the status text opens the save folder
++    SC_AWAY_HIT_COUNT,
++};
++
++struct sc_away_label {
++    char text[160];
++    int px; // font size in pixels
++    SDL_Texture *tex;
++    int w; // texture size in pixels
++    int h;
++};
++
++struct sc_away_toolbar {
++    bool enabled;
++    bool dirty; // a re-render is needed
++
++    SDL_Window *window;
++    SDL_Renderer *renderer;
++    char *serial;
++    char *save_dir; // UTF-8
++    char *config_path; // UTF-8
++    char *record_log_path; // UTF-8
++    SDL_TimerID timer;
++
++    // layout (window coordinates), updated on each render
++    SDL_FRect hit_rects[SC_AWAY_HIT_COUNT];
++
++    enum sc_away_hit hover;
++    enum sc_away_hit pressed;
++    bool press_active; // a mouse press started inside the toolbar
++
++    bool screenshot_busy;
++    bool folder_dialog_open;
++
++    // recording (Windows HANDLE of the child scrcpy process, or NULL)
++    void *rec_process;
++    unsigned long rec_pid;
++    bool rec_stopping;
++    sc_tick rec_start;
++    char *rec_file;
++
++    // transient status message (if status_until != 0)
++    char status[512];
++    bool status_error;
++    sc_tick status_until;
++
++    struct sc_away_label labels[SC_AWAY_HIT_COUNT];
++};
++
++// Initialize the toolbar. If enable is false (or on failure), the toolbar is
++// disabled and all other functions are no-ops.
++void
++sc_away_toolbar_init(struct sc_away_toolbar *tb, SDL_Window *window,
++                     SDL_Renderer *renderer, const char *serial, bool enable);
++
++// Stop recording (gracefully) if any, and release resources
++void
++sc_away_toolbar_destroy(struct sc_away_toolbar *tb);
++
++// Height reserved at the top of the window (0 if disabled)
++uint16_t
++sc_away_toolbar_height(const struct sc_away_toolbar *tb);
++
++// Draw the toolbar (renderer coordinates are in pixels)
++void
++sc_away_toolbar_render(struct sc_away_toolbar *tb, float scale,
++                       int window_width);
++
++// Return true if the event was consumed by the toolbar.
++// After the call, tb->dirty indicates whether a re-render is needed.
++bool
++sc_away_toolbar_handle_event(struct sc_away_toolbar *tb,
++                             const SDL_Event *event);
++
++#endif
+diff --git a/app/src/events.h b/app/src/events.h
+index 0c7b4c3..435a983 100644
+--- a/app/src/events.h
++++ b/app/src/events.h
+@@ -21,6 +21,11 @@ enum {
+     SC_EVENT_AOA_OPEN_ERROR,
+     SC_EVENT_DISCONNECTED_ICON_LOADED,
+     SC_EVENT_DISCONNECTED_TIMEOUT,
++    // AwayScrcpy toolbar
++    SC_EVENT_AWAY_TICK,
++    SC_EVENT_AWAY_SCREENSHOT_DONE,
++    SC_EVENT_AWAY_RECORD_DONE,
++    SC_EVENT_AWAY_FOLDER_SELECTED,
+ };
+ 
+ bool
+diff --git a/app/src/scrcpy.c b/app/src/scrcpy.c
+index 7738800..2209f7f 100644
+--- a/app/src/scrcpy.c
++++ b/app/src/scrcpy.c
+@@ -737,6 +737,7 @@ aoa_complete:
+             .video = options->video_playback,
+             .camera = options->video_source == SC_VIDEO_SOURCE_CAMERA,
+             .flex_display = options->flex_display,
++            .serial = serial,
+             .controller = controller,
+             .fp = fp,
+             .kp = kp,
+diff --git a/app/src/screen.c b/app/src/screen.c
+index 5c280c7..ad2c65f 100644
+--- a/app/src/screen.c
++++ b/app/src/screen.c
+@@ -14,12 +14,26 @@
+ 
+ #define DOWNCAST(SINK) container_of(SINK, struct sc_screen, frame_sink)
+ 
++static inline uint16_t
++toolbar_height(struct sc_screen *screen) {
++    return sc_away_toolbar_height(&screen->toolbar);
++}
++
++// window_width: the target window width, used to compute the window aspect
++// ratio including the toolbar (exact at this width, approximate otherwise)
+ static void
+-set_aspect_ratio(struct sc_screen *screen, struct sc_size content_size) {
++set_aspect_ratio(struct sc_screen *screen, struct sc_size content_size,
++                 uint16_t window_width) {
+     assert(content_size.width && content_size.height);
+ 
+     if (screen->window_aspect_ratio_lock) {
+         float ar = (float) content_size.width / content_size.height;
++        uint16_t tb = toolbar_height(screen);
++        if (tb && window_width) {
++            float content_h = (float) window_width * content_size.height
++                                                   / content_size.width;
++            ar = window_width / (content_h + tb);
++        }
+         bool ok = SDL_SetWindowAspectRatio(screen->window, ar, ar);
+         if (!ok) {
+             LOGW("Could not set window aspect ratio: %s", SDL_GetError());
+@@ -83,14 +97,20 @@ is_optimal_size(struct sc_size current_size, struct sc_size content_size) {
+ //    crops the black borders)
+ //  - it keeps the aspect ratio
+ //  - it scales down to make it fit in the display_size
++//
++// AwayScrcpy: current_size and the result are window sizes (including the
++// toolbar of height tb); the computation is done on the content area.
+ static struct sc_size
+ get_optimal_size(struct sc_size current_size, struct sc_size content_size,
+-                 bool within_display_bounds) {
++                 bool within_display_bounds, uint16_t tb) {
+     if (content_size.width == 0 || content_size.height == 0) {
+         // avoid division by 0
+         return current_size;
+     }
+ 
++    current_size.height = current_size.height > tb
++                        ? current_size.height - tb : 1;
++
+     struct sc_size window_size;
+ 
+     struct sc_size display_size;
+@@ -99,11 +119,14 @@ get_optimal_size(struct sc_size current_size, struct sc_size content_size,
+         // do not constraint the size
+         window_size = current_size;
+     } else {
++        display_size.height = display_size.height > tb
++                            ? display_size.height - tb : 1;
+         window_size.width = MIN(current_size.width, display_size.width);
+         window_size.height = MIN(current_size.height, display_size.height);
+     }
+ 
+     if (is_optimal_size(window_size, content_size)) {
++        window_size.height += tb;
+         return window_size;
+     }
+ 
+@@ -120,6 +143,7 @@ get_optimal_size(struct sc_size current_size, struct sc_size content_size,
+                           / content_size.height;
+     }
+ 
++    window_size.height += tb;
+     return window_size;
+ }
+ 
+@@ -127,10 +151,11 @@ get_optimal_size(struct sc_size current_size, struct sc_size content_size,
+ // req_width and req_height, if not 0, are the sizes requested by the user
+ static inline struct sc_size
+ get_initial_optimal_size(struct sc_size content_size, uint16_t req_width,
+-                         uint16_t req_height) {
++                         uint16_t req_height, uint16_t tb) {
+     struct sc_size window_size;
+     if (!req_width && !req_height) {
+-        window_size = get_optimal_size(content_size, content_size, true);
++        struct sc_size current = {content_size.width, content_size.height + tb};
++        window_size = get_optimal_size(current, content_size, true, tb);
+     } else {
+         if (req_width) {
+             window_size.width = req_width;
+@@ -227,8 +252,11 @@ sc_screen_update_content_rect(struct sc_screen *screen) {
+     bool is_icon = !screen->video || screen->disconnected;
+ 
+     struct sc_size window_size = sc_sdl_get_window_size(screen->window);
++    uint16_t tb = toolbar_height(screen);
++    window_size.height = window_size.height > tb ? window_size.height - tb : 1;
+     compute_content_rect(window_size, screen->content_size, is_icon,
+                          screen->render_fit, &screen->rect);
++    screen->rect.y += tb;
+ }
+ 
+ // render the texture to the renderer
+@@ -306,6 +334,15 @@ sc_screen_render(struct sc_screen *screen, bool update_content_rect) {
+     }
+ 
+ end:
++    if (sc_away_toolbar_height(&screen->toolbar)) {
++        float tb_scale = SDL_GetWindowPixelDensity(screen->window);
++        if (tb_scale == 0) {
++            tb_scale = 1;
++        }
++        struct sc_size ws = sc_sdl_get_window_size(screen->window);
++        sc_away_toolbar_render(&screen->toolbar, tb_scale, ws.width);
++        screen->toolbar.dirty = false;
++    }
+     sc_sdl_render_present(renderer);
+ }
+ 
+@@ -338,8 +375,9 @@ sc_screen_on_resize(struct sc_screen *screen, const SDL_WindowEvent *event) {
+         if (screen->flex_display) {
+             assert(!(event->data1 & ~0xFFFF));
+             assert(!(event->data2 & ~0xFFFF));
++            uint16_t tb = toolbar_height(screen);
+             uint16_t width = event->data1;
+-            uint16_t height = event->data2;
++            uint16_t height = event->data2 > tb ? event->data2 - tb : 1;
+ 
+             struct sc_resize_tracker *tracker = &screen->resize_tracker;
+             if (tracker->time
+@@ -477,6 +515,9 @@ sc_screen_init(struct sc_screen *screen,
+                const struct sc_screen_params *params) {
+     screen->controller = params->controller;
+ 
++    // AwayScrcpy: disabled until fully initialized (at the end)
++    sc_away_toolbar_init(&screen->toolbar, NULL, NULL, NULL, false);
++
+     screen->resize_pending = false;
+     screen->window_shown = false;
+     screen->paused = false;
+@@ -701,6 +742,10 @@ sc_screen_init(struct sc_screen *screen,
+         }
+     }
+ 
++    // AwayScrcpy: toolbar only when there is a video to display
++    sc_away_toolbar_init(&screen->toolbar, screen->window, screen->renderer,
++                         params->serial, params->video);
++
+     return true;
+ 
+ error_destroy_texture:
+@@ -735,20 +780,21 @@ sc_screen_show_initial_window(struct sc_screen *screen) {
+         .y = y,
+     };
+ 
++    uint16_t tb = toolbar_height(screen);
+     struct sc_size window_size =
+         get_initial_optimal_size(screen->content_size, screen->req.width,
+-                                                       screen->req.height);
++                                 screen->req.height, tb);
+ 
+     if (screen->flex_display
+             && window_size.width == screen->content_size.width
+-            && window_size.height == screen->content_size.height) {
++            && window_size.height == screen->content_size.height + tb) {
+         // Avoid sending an unnecessary initial "resize display" request to the
+         // server if the size has not changed.
+-        sc_screen_track_resize(screen, window_size);
++        sc_screen_track_resize(screen, screen->content_size);
+     }
+ 
+     assert(is_windowed(screen));
+-    set_aspect_ratio(screen, screen->content_size);
++    set_aspect_ratio(screen, screen->content_size, window_size.width);
+     sc_sdl_set_window_size(screen->window, window_size);
+     sc_sdl_set_window_position(screen->window, position);
+ 
+@@ -799,6 +845,7 @@ sc_screen_destroy(struct sc_screen *screen) {
+     if (screen->disconnect_started) {
+         sc_disconnect_destroy(&screen->disconnect);
+     }
++    sc_away_toolbar_destroy(&screen->toolbar);
+     sc_texture_destroy(&screen->tex);
+     av_frame_free(&screen->frame);
+ #ifdef SC_DISPLAY_FORCE_OPENGL_CORE_PROFILE
+@@ -827,18 +874,22 @@ resize_for_content(struct sc_screen *screen, struct sc_size old_content_size,
+                    struct sc_size new_content_size) {
+     assert(screen->video);
+ 
++    uint16_t tb = toolbar_height(screen);
+     struct sc_size target_size = new_content_size;
+     if (!screen->flex_display) {
+         struct sc_size window_size = sc_sdl_get_window_size(screen->window);
++        uint16_t area_height = window_size.height > tb
++                             ? window_size.height - tb : 1;
+         // Scale proportionally
+         target_size.width = (uint32_t) window_size.width * target_size.width
+                           / old_content_size.width;
+-        target_size.height = (uint32_t) window_size.height * target_size.height
++        target_size.height = (uint32_t) area_height * target_size.height
+                            / old_content_size.height;
+     }
+-    target_size = get_optimal_size(target_size, new_content_size, true);
++    target_size.height += tb;
++    target_size = get_optimal_size(target_size, new_content_size, true, tb);
+     assert(is_windowed(screen));
+-    set_aspect_ratio(screen, new_content_size);
++    set_aspect_ratio(screen, new_content_size, target_size.width);
+     sc_sdl_set_window_size(screen->window, target_size);
+ }
+ 
+@@ -853,7 +904,9 @@ set_content_size(struct sc_screen *screen, struct sc_size new_content_size,
+         } else if (screen->flex_display) {
+             // Force a display resize, the client cannot resize in fullscreen
+             struct sc_size size = sc_sdl_get_window_size(screen->window);
+-            sc_screen_request_resize_display(screen, size.width, size.height);
++            uint16_t tb = toolbar_height(screen);
++            uint16_t height = size.height > tb ? size.height - tb : 1;
++            sc_screen_request_resize_display(screen, size.width, height);
+         } else if (!screen->resize_pending) {
+             // Store the windowed size to be able to compute the optimal size
+             // once fullscreen/maximized/minimized are disabled
+@@ -1025,18 +1078,21 @@ sc_screen_resize_to_fit(struct sc_screen *screen) {
+ 
+     struct sc_size window_size = sc_sdl_get_window_size(screen->window);
+ 
++    uint16_t tb = toolbar_height(screen);
++
+     if (screen->render_fit == SC_RENDER_FIT_UNSCALED) {
+         struct sc_size content_size = screen->content_size;
+-        set_aspect_ratio(screen, content_size);
+-        sc_sdl_set_window_size(screen->window, content_size);
++        struct sc_size target = {content_size.width, content_size.height + tb};
++        set_aspect_ratio(screen, content_size, target.width);
++        sc_sdl_set_window_size(screen->window, target);
+ 
+         int32_t x_offset = 0;
+-        if (content_size.width < window_size.width) {
+-            x_offset = (window_size.width - content_size.width) / 2;
++        if (target.width < window_size.width) {
++            x_offset = (window_size.width - target.width) / 2;
+         }
+         int32_t y_offset = 0;
+-        if (content_size.height < window_size.height) {
+-            y_offset = (window_size.height - content_size.height) / 2;
++        if (target.height < window_size.height) {
++            y_offset = (window_size.height - target.height) / 2;
+         }
+         assert(x_offset >= 0 && y_offset >= 0);
+         if (x_offset || y_offset) {
+@@ -1056,7 +1112,7 @@ sc_screen_resize_to_fit(struct sc_screen *screen) {
+     struct sc_point point = sc_sdl_get_window_position(screen->window);
+ 
+     struct sc_size optimal_size =
+-        get_optimal_size(window_size, screen->content_size, false);
++        get_optimal_size(window_size, screen->content_size, false, tb);
+ 
+     // Center the window related to the device screen
+     assert(optimal_size.width <= window_size.width);
+@@ -1067,7 +1123,7 @@ sc_screen_resize_to_fit(struct sc_screen *screen) {
+         .y = point.y + (window_size.height - optimal_size.height) / 2,
+     };
+ 
+-    set_aspect_ratio(screen, screen->content_size);
++    set_aspect_ratio(screen, screen->content_size, optimal_size.width);
+     sc_sdl_set_window_size(screen->window, optimal_size);
+     sc_sdl_set_window_position(screen->window, new_position);
+     LOGD("Resized to optimal size: %ux%u", optimal_size.width,
+@@ -1083,8 +1139,10 @@ sc_screen_resize_to_pixel_perfect(struct sc_screen *screen) {
+     }
+ 
+     struct sc_size content_size = screen->content_size;
+-    set_aspect_ratio(screen, content_size);
+-    sc_sdl_set_window_size(screen->window, content_size);
++    struct sc_size target = {content_size.width,
++                             content_size.height + toolbar_height(screen)};
++    set_aspect_ratio(screen, content_size, target.width);
++    sc_sdl_set_window_size(screen->window, target);
+     LOGD("Resized to pixel-perfect: %ux%u", content_size.width,
+                                             content_size.height);
+ }
+@@ -1185,6 +1243,15 @@ sc_screen_handle_event(struct sc_screen *screen, const SDL_Event *event) {
+             return;
+     }
+ 
++    // AwayScrcpy toolbar
++    bool consumed = sc_away_toolbar_handle_event(&screen->toolbar, event);
++    if (screen->toolbar.dirty && screen->window_shown) {
++        sc_screen_render(screen, false);
++    }
++    if (consumed) {
++        return;
++    }
++
+     if (sc_screen_is_relative_mode(screen)
+             && sc_mouse_capture_handle_event(&screen->mc, event)) {
+         // The mouse capture handler consumed the event
+diff --git a/app/src/screen.h b/app/src/screen.h
+index a8058d9..501fec9 100644
+--- a/app/src/screen.h
++++ b/app/src/screen.h
+@@ -10,6 +10,7 @@
+ #include <libavutil/frame.h>
+ #include <libavutil/pixfmt.h>
+ 
++#include "away_toolbar.h"
+ #include "controller.h"
+ #include "coords.h"
+ #include "disconnect.h"
+@@ -49,6 +50,7 @@ struct sc_screen {
+     } bg;
+ 
+     struct sc_texture tex;
++    struct sc_away_toolbar toolbar; // AwayScrcpy
+     struct sc_input_manager im;
+     struct sc_mouse_capture mc; // only used in mouse relative mode
+     struct sc_fps_counter fps_counter;
+@@ -114,6 +116,8 @@ struct sc_screen_params {
+     bool camera;
+     bool flex_display;
+ 
++    const char *serial; // AwayScrcpy: device serial (for the toolbar)
++
+     struct sc_controller *controller;
+     struct sc_file_pusher *fp;
+     struct sc_key_processor *kp;
