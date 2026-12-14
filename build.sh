@@ -18,6 +18,9 @@ if [ ! -d scrcpy ]; then
   git -C scrcpy apply --whitespace=nowarn ../patches/awayscrcpy-toolbar.patch
 fi
 
+# program icon (exe resource; the window icon is dist/scrcpy.png below)
+cp assets/icon.ico scrcpy/app/data/icon.ico
+
 [ -d deps/sysroot ] || SCRCPY_RELEASE_DIR="$REL" bash deps/make_sysroot.sh
 export PKG_CONFIG=pkgconf
 export PKG_CONFIG_LIBDIR="$ROOT/deps/sysroot/lib/pkgconfig"
@@ -33,6 +36,7 @@ ninja -C build
 rm -rf dist; mkdir -p dist
 cp build/app/scrcpy.exe dist/
 cp "$REL"/*.dll "$REL"/adb.exe "$REL"/scrcpy-server "$REL"/*.png "$REL"/scrcpy-noconsole.vbs dist/
+cp assets/icon.png dist/scrcpy.png
 cp LICENSE dist/LICENSE.txt
 cp THIRD-PARTY-NOTICES.md dist/THIRD-PARTY-NOTICES.txt
 echo "OK -> $ROOT/dist/scrcpy.exe"

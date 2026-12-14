@@ -4,7 +4,7 @@
 
 #define AppName "AwayScrcpy"
 #ifndef AppVersion
-  #define AppVersion "1.0.1"
+  #define AppVersion "1.0.2"
 #endif
 
 [Setup]
@@ -27,7 +27,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 LicenseFile=LICENSE
 OutputDir=installer
 OutputBaseFilename=AwayScrcpy-Setup-{#AppVersion}
-SetupIconFile=scrcpy\app\data\icon.ico
+SetupIconFile=assets\icon.ico
 UninstallDisplayIcon={app}\scrcpy.exe
 Compression=lzma2/max
 SolidCompression=yes
